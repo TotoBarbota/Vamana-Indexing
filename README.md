@@ -100,6 +100,58 @@ In this case the graph will be stored in a file named __stitchedGraph_R<r>.bin__
 The Filtered graph can be created by running the ```recallFilteredVamana``` executable.
 
 
+## Live 3D Vamana Visualizer
+
+The visualizer runs the Project 3 stitched Vamana indexer and displays its live search, robust-prune, and edge-update events in a native C window. It reduces each input vector to 3D with PCA over up to 4,096 evenly-spaced dataset rows (all rows for smaller runs). The first three principal components and their explained-variance percentages are shown in the window. PCA preserves the strongest variance directions; a 3D view cannot preserve every distance from the original vector dimensions. Every outgoing edge between displayed points is drawn continuously, not only for the selected point. Nodes are spheres colored by outgoing degree (blue = few links, red = many); select a sphere to inspect its category and outgoing links. Large datasets show a deterministic point sample of up to 18,000 points, with edges among the displayed sample.
+
+### Requirements
+
+Install a C compiler, pthreads, and Raylib development files. The build uses `pkg-config raylib` when the package provides its metadata; it also supports the standard `/usr/local` Raylib install built from upstream source.
+
+For Ubuntu or WSL, the following installs the build tools and Raylib's Linux graphics dependencies, then builds and installs Raylib 5.5:
+
+```sh
+sudo apt update
+sudo apt install -y build-essential git pkg-config libasound2-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev libglu1-mesa-dev libxcursor-dev libxinerama-dev
+git clone --depth 1 --branch 5.5 https://github.com/raysan5/raylib.git ~/raylib
+make -C ~/raylib/src PLATFORM=PLATFORM_DESKTOP
+sudo make -C ~/raylib/src install
+sudo ldconfig
+```
+
+Raylib is also available as `libraylib-dev` in some distribution releases. If it is available for your release, installing that package together with `pkg-config` and `build-essential` is sufficient. See the [official Raylib Linux guide](https://github.com/raysan5/raylib/wiki/Working-on-GNU-Linux) for other platforms and package names.
+
+### Build and run
+
+```sh
+make visualize
+./vamanaVisualizer -b testSets/dummy-data.bin --max-points 500 --seed 42 -L 100 -R 30 -a 1.2 -t 1
+```
+
+The command indexes a small, repeatable 500-point slice of the bundled 10,000-point dummy dataset so its full graph is easy to inspect. The window starts indexing at a deliberately slow pace. Left-click and drag the graph to orbit (right-drag also works); use the wheel to zoom and click a sphere without dragging to inspect it. Scroll over the connection list to browse every outgoing edge for the selected point. The control panel has Restart, Pause/Resume, Step, Slower, Faster, Max speed, KNN links, Categories, and Focus controls. Restart cancels the current indexing run, clears its partial graph, and starts the same dataset and parameters from the beginning. Focus is on by default: while greedy search or robust prune is active, it dims unrelated points and links to emphasize the current step. Turn Focus off with the button or `H` to return to the undimmed graph. The start point is marked gold, greedy-search expansions cyan, visited points orange, prune candidates violet, rejected candidates red, and alpha-coverage witnesses purple. Keyboard shortcuts are Space (pause/resume), N (one step), `+`/`-` (change pace), M (maximum speed), F (follow the current point), K (toggle exact-neighbor links), C (switch between degree heat and category colors), H (toggle step focus), and Left/Right (select another visible point).
+
+For a category-free standard `.fvecs` dataset, add `--fvecs`. The loader reads each record's dimension (3 to 256) and all of its float coordinates, then puts every vector in one synthetic category so the stitched indexer can build a single graph. Project 1's SIFT-small 128D base dataset is included at `testSets/siftsmall/siftsmall_base.fvecs`:
+
+```sh
+./vamanaVisualizer -b testSets/siftsmall/siftsmall_base.fvecs --fvecs --max-points 500 --seed 42 -L 100 -R 30 -a 1.2 -t 1
+```
+
+The existing project `.bin` format remains supported without `--fvecs`; it stores category and timestamp values alongside each 100-dimensional vector. Both the Vamana distance calculations and the visualizer's PCA and exact-KNN overlays use the full input dimension, including SIFT's 128 dimensions.
+
+The graph is drawn in gray, selected-point Vamana links in cyan, exact same-category nearest neighbors in gold, and greedy-search visits as orange rings. Search visits are markers rather than edges because Vamana evaluates a candidate without necessarily traversing a direct edge to it. During robust prune, a rejected candidate is highlighted red and its alpha-coverage witness purple. Sphere colors default to outgoing-degree heat (blue for few links through red for many); switch to category colors to inspect category structure in the PCA layout. The selected-point panel lists the exact nearest IDs and reports two separate overlaps: how many exact neighbors are present in the current Vamana graph, and how many remain neighbors in the PCA 3D projection. Exact KNN calculations run on a background worker; use manual selection during indexing, or let indexing finish while following the current point.
+
+The edge renderer caches its batched graph-line snapshot and rebuilds it only after graph changes; GPU work does not hold the indexer's graph lock. Sphere detail decreases as the displayed sample grows to keep large views responsive; the window also shows its current FPS and the number of displayed edge directions.
+
+The arguments are the same Vamana parameters used by the other executables: `-b` for the base dataset, `-L` for greedy-search width, `-R` for the maximum degree, `-a` for alpha, and `-t` for worker threads. Stitched indexing uses `R / 2` per category graph, as the existing `stitchedVamana` executable does. The completed graph is saved under `graphs/stitchedVisualizer_...bin`; pass `--graph <path>` to choose another output path. Increase `--max-points` to index and render more of the dataset; `--trace visualizer-events.csv` writes the event stream for inspection.
+
+To build with debug symbols and no optimization:
+
+```sh
+make visualize-debug
+./vamanaVisualizer-debug -b testSets/dummy-data.bin -L 80 -R 24 -a 1.2 -t 1 --max-points 800 --seed 42 --trace visualizer-events.csv
+```
+
+
 # Cleaning
 
 To clean the object files run

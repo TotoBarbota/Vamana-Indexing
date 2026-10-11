@@ -4,6 +4,8 @@
 #include <stdint.h>
 #include <pthread.h>
 
+struct GraphObserver;
+
 // ==================== Structures ==================== //
 
 typedef struct {
@@ -21,7 +23,7 @@ typedef struct {
     int point_index;
     int category;  // Categorical attribute C
     float timestamp;  // Timestamp attribute T
-    float *vectors;     // Array for the remaining 100-dimensional vectors
+    float *vectors;     // Array for vector coordinates (length is DatasetInfo.num_dimensions)
 } DataPoint;
 
 // Define a struct for the result
@@ -38,7 +40,7 @@ typedef struct {
     int v; // Value for categorical attribute (or -1)
     float l; // Lower bound for timestamp attribute (or -1)
     float r; // Upper bound for timestamp attribute (or -1)
-    float *query_vector; // 100-dimensional query vector
+    float *query_vector; // Query vector coordinates
 } QueryPoint;
 
 // Define the QueryInfo structure
@@ -115,6 +117,7 @@ typedef struct {
     float a;
     int R_small;
     Graph* filter_graph;
+    struct GraphObserver *observer;
     double totalTimeTaken;
     double min_time;
     double max_time;

@@ -4,3 +4,5 @@ testSets/contest-queries-release-1m.bin
 testSets/contest-data-release-1m.bin
 graphs/
 *.bin
+vamanaVisualizer
+vamanaVisualizer-debug

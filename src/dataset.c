@@ -98,6 +98,7 @@ DatasetInfo* read_dataset(const char *filename) {
         return NULL;
     }
     dataset->num_vectors = (int)num_vectors;
+    dataset->num_dimensions = 100;
     printf("Found #%d - ", dataset->num_vectors);
     dataset->filterInfo = initialise_filters();
 

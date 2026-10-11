@@ -8,6 +8,11 @@
 
 #include "timeFunctions.h"
 
+static int observer_should_cancel(GraphObserver *observer) {
+    return observer && observer->should_cancel &&
+           observer->should_cancel(observer->context);
+}
+
 // Function to compare two integers for sorting
 int compare_desc(const void* a, const void* b) {
     return (*(int*)b - *(int*)a);
@@ -38,6 +43,7 @@ void* thread_function_vamana_indexing(void* args) {
 
     // Process the assigned filters
     for (int i = 0; i < numOfFilters; i++) {
+        if (observer_should_cancel(thread_args->observer)) break;
         // Perform the tasks for the specific filter
         int filterIndex = filterList[i];
 
@@ -58,6 +64,7 @@ void* thread_function_vamana_indexing(void* args) {
         // printf("Thread %d Indexing filter graph %d with %d points\n",thread_args->id, filterIndex, dataset->filterInfo.filtersPoints[filterIndex].count);
         DatasetInfo filter_dataset;
         filter_dataset.num_vectors = dataset->filterInfo.filtersPoints[filterIndex].count;
+        filter_dataset.num_dimensions = dataset->num_dimensions > 0 ? dataset->num_dimensions : 100;
         filter_dataset.datapoints = (DataPoint *)calloc(filter_dataset.num_vectors, sizeof(DataPoint));
         if(filter_dataset.datapoints == NULL){
             printf("Memory allocation failed filter_dataset.datapoint!\n");
@@ -87,7 +94,8 @@ void* thread_function_vamana_indexing(void* args) {
             // }
         }
         // For each filter, run the vamana algorithm
-        Graph temp_graph = vamana_indexing(filter_dataset, L_small, a, R_small);
+        Graph temp_graph = vamana_indexing_observed(filter_dataset, L_small, a, R_small,
+                                                   thread_args->observer);
         thread_args->filter_graph[i] = temp_graph;
         free(filter_dataset.datapoints); // Free the allocated memory after use
 
@@ -102,7 +110,7 @@ void* thread_function_vamana_indexing(void* args) {
         }
     }
     double elapsedTime = get_elapsed_time(start_time);
-    avg_time = total_time / numOfFilters;
+    avg_time = numOfFilters > 0 ? total_time / numOfFilters : 0.0;
     thread_args->totalTimeTaken = elapsedTime;
     thread_args->min_time = min_time;
     thread_args->max_time = max_time;
@@ -113,7 +121,9 @@ void* thread_function_vamana_indexing(void* args) {
 
 
 // Modify the threadStitchedVamanaIndexing function to divide filters among threads
-Graph* threadStitchedVamanaIndexing(DatasetInfo* dataset, int L_small, float a, int R_small, int numOfThreads, FILE* resultFile) {
+Graph* threadStitchedVamanaIndexing_observed(DatasetInfo* dataset, int L_small, float a,
+                                             int R_small, int numOfThreads, FILE* resultFile,
+                                             GraphObserver *observer) {
     
     if(dataset == NULL){
         printf("Dataset is NULL\n");
@@ -191,13 +201,12 @@ Graph* threadStitchedVamanaIndexing(DatasetInfo* dataset, int L_small, float a, 
     for (int i = 0; i < numOfThreads; i++) {
         // printf("Thread %d had %d load\n", i, threadLoad[i]);
         thread_args[i].id = i;
-        thread_args[i].dataset = (DatasetInfo*)malloc(sizeof(DatasetInfo));
         thread_args[i].dataset = dataset;
         // Add the list of Filters to the arguments of the thread "i"
         thread_args[i].filterList = (int*)malloc(threadFilterCount[i] * sizeof(int));
 
         int j = 0;
-        while(threadFilterList[i][j] != -1 && j < dataset->filterInfo.num_filters){
+        while(j < dataset->filterInfo.num_filters && threadFilterList[i][j] != -1){
             // printf("Loading thread_args[%d].filterList[%d] <- %d\n", i, j, threadFilterList[i][j]);
             thread_args[i].filterList[j] = threadFilterList[i][j];
             ++j;
@@ -208,7 +217,9 @@ Graph* threadStitchedVamanaIndexing(DatasetInfo* dataset, int L_small, float a, 
         thread_args[i].L_small = L_small;
         thread_args[i].a = a;
         thread_args[i].R_small = R_small;
-        thread_args[i].filter_graph = (Graph*) malloc(thread_args[i].numOfFilters * sizeof(Graph));
+        thread_args[i].observer = observer;
+        thread_args[i].filter_graph = (Graph*) calloc(
+            (size_t)thread_args[i].numOfFilters, sizeof(Graph));
         thread_args[i].totalTimeTaken = 0.0;
         thread_args[i].avg_time = 0.0;
         thread_args[i].min_time = 0.0;
@@ -220,7 +231,8 @@ Graph* threadStitchedVamanaIndexing(DatasetInfo* dataset, int L_small, float a, 
 
     //  threadFilterCount  threadFilterList  threadOrder
     // filter_graph[num_filters of the dataset]
-    Graph* filter_graph = (Graph*) malloc(dataset->filterInfo.num_filters * sizeof(Graph));
+    Graph* filter_graph = (Graph*) calloc((size_t)dataset->filterInfo.num_filters,
+                                          sizeof(Graph));
 
 
     // Make sure to close the file after usage
@@ -241,6 +253,8 @@ Graph* threadStitchedVamanaIndexing(DatasetInfo* dataset, int L_small, float a, 
             filter_graph[threadFilterList[i][j]] = thread_filter_graphs[j];
             // fprint_graph(&filter_graph[threadFilterList[i][j]], stdout);
         }
+        free(thread_filter_graphs);
+        free(thread_args[i].filterList);
 
     }
     // printf("Joined!\n");
@@ -248,4 +262,10 @@ Graph* threadStitchedVamanaIndexing(DatasetInfo* dataset, int L_small, float a, 
     free(thread_args);
 
     return filter_graph;
+}
+
+Graph* threadStitchedVamanaIndexing(DatasetInfo* dataset, int L_small, float a, int R_small,
+                                    int numOfThreads, FILE* resultFile) {
+    return threadStitchedVamanaIndexing_observed(dataset, L_small, a, R_small,
+                                                 numOfThreads, resultFile, NULL);
 }

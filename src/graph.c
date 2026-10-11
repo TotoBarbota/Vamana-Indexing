@@ -13,6 +13,76 @@
 #include "../headers/dataset.h"
 #include "../headers/structs.h"
 
+typedef struct {
+    GraphObserver *observer;
+    int filter_category;
+    int current_point;
+    int completed_points;
+    int total_points;
+} VamanaTrace;
+
+static int trace_point_id(const Graph *graph, int local_index) {
+    if (!graph || local_index < 0 || local_index >= graph->num_points) return -1;
+    return graph->points[local_index].index;
+}
+
+static void emit_vamana_event_with_candidates(VamanaTrace *trace, const Graph *graph,
+                                              VamanaEventType type, int source_local,
+                                              int target_local, int candidate_count,
+                                              int selected_count,
+                                              const int *candidate_positions,
+                                              int candidate_position_count) {
+    if (!trace || !trace->observer || !trace->observer->on_event) return;
+    VamanaEvent event;
+    event.type = type;
+    event.filter_category = trace->filter_category;
+    event.completed_points = trace->completed_points;
+    event.total_points = trace->total_points;
+    event.source_index = trace_point_id(graph, source_local);
+    event.target_index = trace_point_id(graph, target_local);
+    event.witness_index = -1;
+    event.source_position = source_local;
+    event.target_position = target_local;
+    event.candidate_count = candidate_count;
+    event.selected_count = selected_count;
+    event.candidate_positions = candidate_positions;
+    event.candidate_position_count = candidate_position_count;
+    trace->observer->on_event(trace->observer->context, graph, &event);
+}
+
+static void emit_vamana_event(VamanaTrace *trace, const Graph *graph,
+                              VamanaEventType type, int source_local, int target_local,
+                              int candidate_count, int selected_count) {
+    emit_vamana_event_with_candidates(trace, graph, type, source_local, target_local,
+                                      candidate_count, selected_count, NULL, 0);
+}
+
+static int trace_should_cancel(const VamanaTrace *trace) {
+    return trace && trace->observer && trace->observer->should_cancel &&
+           trace->observer->should_cancel(trace->observer->context);
+}
+
+static void emit_pruned_candidate(VamanaTrace *trace, const Graph *graph,
+                                  int point_local, int candidate_local, int witness_local,
+                                  int candidate_count, int selected_count) {
+    if (!trace || !trace->observer || !trace->observer->on_event) return;
+    VamanaEvent event;
+    event.type = VAMANA_EVENT_CANDIDATE_PRUNED;
+    event.filter_category = trace->filter_category;
+    event.completed_points = trace->completed_points;
+    event.total_points = trace->total_points;
+    event.source_index = trace_point_id(graph, point_local);
+    event.target_index = trace_point_id(graph, candidate_local);
+    event.witness_index = trace_point_id(graph, witness_local);
+    event.source_position = point_local;
+    event.target_position = candidate_local;
+    event.candidate_count = candidate_count;
+    event.selected_count = selected_count;
+    event.candidate_positions = NULL;
+    event.candidate_position_count = 0;
+    trace->observer->on_event(trace->observer->context, graph, &event);
+}
+
 
 
 /**
@@ -26,7 +96,7 @@ Graph initialise_graph(DatasetInfo* dataset, int max_edges) {
     Graph graph;
 
     int base_num_points = dataset->num_vectors;
-    int base_num_dimensions = 100;
+    int base_num_dimensions = dataset->num_dimensions > 0 ? dataset->num_dimensions : 100;
 
     graph.points = (Point*)malloc(base_num_points * sizeof(Point));
 
@@ -381,7 +451,8 @@ int sort_array_based_on_dataset(DatasetInfo *dataset, int *array, int array_size
     for (int i = 0; i < array_size; i++) {
         int point_index = array[i];
         DataPoint *point = &dataset->datapoints[point_index];
-        distances[i] = squared_euclidean_distance(point->vectors, Xq, 100);
+        int dimensions = dataset->num_dimensions > 0 ? dataset->num_dimensions : 100;
+        distances[i] = squared_euclidean_distance(point->vectors, Xq, dimensions);
     }
 
     // Sort both the distances and indexes arrays using a basic selection sort
@@ -1132,10 +1203,12 @@ void removeElement(int **array, int *size, int position) {
  * @param a The pruning parameter
  * @param R The maximum number of neighbors of p
  */
-void robustPrune(Graph *graph, int p_index, int **V, int *V_size, float a, int R) {
+static void robust_prune_impl(Graph *graph, int p_index, int **V, int *V_size, float a, int R,
+                              VamanaTrace *trace) {
 
     // Add to V all the neighbors of p and remove p from v if it exists
     for (int i = 0; i < graph->points[p_index].edge_count; i++) {
+        if (trace_should_cancel(trace)) return;
         int toIndex = graph->points[p_index].edges[i];
         // Add to V all the neighbors of p
         if (!arrayContains(*V, *V_size, toIndex)) {
@@ -1150,7 +1223,15 @@ void robustPrune(Graph *graph, int p_index, int **V, int *V_size, float a, int R
         removeElement(V, V_size, position);
     }
 
-    // Set reset edges of p
+    emit_vamana_event_with_candidates(trace, graph, VAMANA_EVENT_PRUNE_START,
+                                      p_index, -1, *V_size,
+                                      graph->points[p_index].edge_count,
+                                      *V, *V_size);
+    if (trace_should_cancel(trace)) return;
+
+    // Reset p's existing outgoing edges before selecting the pruned neighborhood.
+    emit_vamana_event(trace, graph, VAMANA_EVENT_EDGE_CLEAR, p_index, -1, *V_size, 0);
+    if (trace_should_cancel(trace)) return;
     for (int i = 0; i < graph->points[p_index].edge_count; i++) {
         graph->points[p_index].edges[i] = -1;
     }
@@ -1161,11 +1242,13 @@ void robustPrune(Graph *graph, int p_index, int **V, int *V_size, float a, int R
 
     // While V is not empty
     while(*V_size > 0) {
+        if (trace_should_cancel(trace)) return;
 
         // set as P* the closest point in V to p
         int min_distance = INF;
         int min_index = -1;
         for (int i = 0; i < *V_size; i++) {
+            if (trace_should_cancel(trace)) return;
             p_star = &graph->points[(*V)[i]];
             float distance = squared_euclidean_distance(graph->points[p_index].coordinates, p_star->coordinates, graph->num_dimensions);
             if (distance < min_distance) {
@@ -1175,9 +1258,16 @@ void robustPrune(Graph *graph, int p_index, int **V, int *V_size, float a, int R
         }
     
         if((*V)[min_index] != p_index){
-            p_star = &graph->points[(*V)[min_index]];
+            int selected_candidate = (*V)[min_index];
+            p_star = &graph->points[selected_candidate];
+            emit_vamana_event(trace, graph, VAMANA_EVENT_PRUNE_SELECT, p_index,
+                              selected_candidate, *V_size, graph->points[p_index].edge_count);
+            if (trace_should_cancel(trace)) return;
             // printf("Adding edge from %d -> %d\n", p_index, (*V)[min_index]);
-            addEdge(&graph->points[p_index], (*V)[min_index]);
+            addEdge(&graph->points[p_index], selected_candidate);
+            emit_vamana_event(trace, graph, VAMANA_EVENT_EDGE_ADD, p_index,
+                              selected_candidate, *V_size, graph->points[p_index].edge_count);
+            if (trace_should_cancel(trace)) return;
             // if the number of neighbors of p is equal to R then break
             if (graph->points[p_index].edge_count == R) {
                 break;
@@ -1185,11 +1275,18 @@ void robustPrune(Graph *graph, int p_index, int **V, int *V_size, float a, int R
 
             // for every point p' in V
             for (int i = 0; i < *V_size; i++) {
+                if (trace_should_cancel(trace)) return;
                 // if a * d(p*, p') <= d(p, p') then remove p' from V
                 // d(p*, p') = squared_euclidean_distance(graph->points[(*V)[i]].coordinates, p_star->coordinates, graph->num_dimensions
                 float DISTANCE_PSTAR_PPRIME = squared_euclidean_distance(p_star->coordinates, graph->points[(*V)[i]].coordinates, graph->num_dimensions);
                 float DISTANCE_P_PPRIME = squared_euclidean_distance(graph->points[p_index].coordinates, graph->points[(*V)[i]].coordinates, graph->num_dimensions);
                 if (a * DISTANCE_PSTAR_PPRIME <= DISTANCE_P_PPRIME) {
+                    if ((*V)[i] != selected_candidate) {
+                        emit_pruned_candidate(trace, graph, p_index, (*V)[i],
+                                              selected_candidate, *V_size,
+                                              graph->points[p_index].edge_count);
+                        if (trace_should_cancel(trace)) return;
+                    }
                     removeElement(V, V_size, i);
                 }
             }
@@ -1199,6 +1296,10 @@ void robustPrune(Graph *graph, int p_index, int **V, int *V_size, float a, int R
 
     }
     
+}
+
+void robustPrune(Graph *graph, int p_index, int **V, int *V_size, float a, int R) {
+    robust_prune_impl(graph, p_index, V, V_size, a, R, NULL);
 }
 
 /**
@@ -1216,7 +1317,8 @@ void robustPrune(Graph *graph, int p_index, int **V, int *V_size, float a, int R
  * @param Lamda_size The size of Lamda.
  * @param L The limit on the number of points to consider.
  */
-void greedy_search(Graph *graph, float *Xq, int start_index, int **V, int *V_size, int **Lamda, int *Lamda_size, int L) {
+static void greedy_search_impl(Graph *graph, float *Xq, int start_index, int **V, int *V_size,
+                               int **Lamda, int *Lamda_size, int L, VamanaTrace *trace) {
 
     // Allocate initial space for V and Lamda
     *V = (int *)malloc(sizeof(int));
@@ -1241,10 +1343,12 @@ void greedy_search(Graph *graph, float *Xq, int start_index, int **V, int *V_siz
 
     // Main loop: Continue until Lamda_minus_V is empty
     while (Lamda_minus_V_size > 0) {
+        if (trace_should_cancel(trace)) break;
         // Select the point p* from Lamda_minus_V that is closest to the query point Xq
         int closest_index = -1;
         float min_distance = FLT_MAX;
         for (int i = 0; i < Lamda_minus_V_size; i++) {
+            if (trace_should_cancel(trace)) break;
             int current_index = Lamda_minus_V[i];
             // printf("Current index: %d\n", current_index);
             float distance = squared_euclidean_distance(graph->points[current_index].coordinates, Xq, graph->num_dimensions);
@@ -1253,7 +1357,12 @@ void greedy_search(Graph *graph, float *Xq, int start_index, int **V, int *V_siz
                 closest_index = current_index;
             }
         }
+        if (trace_should_cancel(trace)) break;
         Point *p_star = &graph->points[closest_index];
+        emit_vamana_event(trace, graph, VAMANA_EVENT_SEARCH_VISIT,
+                          trace ? trace->current_point : -1, closest_index,
+                          Lamda_minus_V_size, *V_size + 1);
+        if (trace_should_cancel(trace)) break;
 
         // Add p* position to V
         // add_to_dynamic_array(V, V_size, p_star->index);
@@ -1262,9 +1371,11 @@ void greedy_search(Graph *graph, float *Xq, int start_index, int **V, int *V_siz
 
         // Add the neighbors of p* to Lamda
         for (int i = 0; i < p_star->edge_count; i++) {
+            if (trace_should_cancel(trace)) break;
             int neighbor_index = p_star->edges[i];
             add_to_dynamic_array(Lamda, Lamda_size, neighbor_index);
         }
+        if (trace_should_cancel(trace)) break;
 
         // Check if |Lamda| > L
         if (*Lamda_size > L) {
@@ -1288,6 +1399,11 @@ void greedy_search(Graph *graph, float *Xq, int start_index, int **V, int *V_siz
     free(Lamda_minus_V);
 }
 
+void greedy_search(Graph *graph, float *Xq, int start_index, int **V, int *V_size,
+                   int **Lamda, int *Lamda_size, int L) {
+    greedy_search_impl(graph, Xq, start_index, V, V_size, Lamda, Lamda_size, L, NULL);
+}
+
 /**
  * Performs Vamana indexing on a given graph to optimize its structure.
  *
@@ -1307,11 +1423,22 @@ void greedy_search(Graph *graph, float *Xq, int start_index, int **V, int *V_siz
  * @param a The pruning parameter that influences the robustness of pruning.
  * @param R The maximum number of neighbors allowed for a point after pruning.
  */
-Graph vamana_indexing(DatasetInfo dataset, int L, float a, int R) {
+Graph vamana_indexing_observed(DatasetInfo dataset, int L, float a, int R,
+                               GraphObserver *observer) {
 
     // Initialize a random graph from the dataset
-    Graph graph = create_random_graph(dataset, 100, R);
-    if(graph.num_points < R){
+    int dimensions = dataset.num_dimensions > 0 ? dataset.num_dimensions : 100;
+    Graph graph = create_random_graph(dataset, dimensions, R);
+    VamanaTrace trace;
+    trace.observer = observer;
+    trace.filter_category = graph.num_points > 0 ? graph.points[0].category : -1;
+    trace.current_point = -1;
+    trace.completed_points = 0;
+    trace.total_points = graph.num_points;
+    emit_vamana_event(&trace, &graph, VAMANA_EVENT_GRAPH_READY, -1, -1, 0, 0);
+    if (trace_should_cancel(&trace)) return graph;
+    if (graph.num_points <= 0) {
+        emit_vamana_event(&trace, &graph, VAMANA_EVENT_INDEX_DONE, -1, -1, 0, 0);
         return graph;
     }
 
@@ -1335,6 +1462,15 @@ Graph vamana_indexing(DatasetInfo dataset, int L, float a, int R) {
         medoid_index = rand() % graph.num_points;                                   // Random index
     }
 
+    trace.current_point = medoid_index;
+    emit_vamana_event(&trace, &graph, VAMANA_EVENT_START_POINT, medoid_index, -1, 0, 0);
+    if (trace_should_cancel(&trace)) return graph;
+    if (graph.num_points < R) {
+        emit_vamana_event(&trace, &graph, VAMANA_EVENT_INDEX_DONE, -1, -1, 0,
+                          graph.num_points);
+        return graph;
+    }
+
     // int temp_medoid_index = graph.points[medoid_index].index;                                   // Actual index
     // traverse the graph in a random way without repetitions
     bool *shuffled_point_indexes = (bool *)calloc(graph.num_points, sizeof(bool));
@@ -1345,20 +1481,27 @@ Graph vamana_indexing(DatasetInfo dataset, int L, float a, int R) {
     int lamda_size = 0;
     int V_size = 0;
     
-    while(i < graph.num_points) {
+    while(i < graph.num_points && !trace_should_cancel(&trace)) {
         s_index = rand() % graph.num_points;
         if (!shuffled_point_indexes[s_index]) {
             shuffled_point_indexes[s_index] = true;
+            trace.current_point = s_index;
+            emit_vamana_event(&trace, &graph, VAMANA_EVENT_POINT_START, s_index, -1,
+                              0, i);
+            if (trace_should_cancel(&trace)) break;
             // printf("Indexing graph %d point %d | %d / %d\n", graph.points[s_index].category, s_index, i, graph.num_points);
 
             // =============== GREEDY SEARCH ================ //
-            greedy_search(&graph, graph.points[s_index].coordinates, medoid_index, &V, &V_size, &lamda, &lamda_size, L);
+            greedy_search_impl(&graph, graph.points[s_index].coordinates, medoid_index,
+                               &V, &V_size, &lamda, &lamda_size, L, &trace);
+            if (trace_should_cancel(&trace)) break;
             // =============== ROBUST PRUNE ================ //
 
             // printf("\nV before Robust Prune\n");
             // printArray(V, V_size);
 
-            robustPrune(&graph, s_index, &V, &V_size, a, R);
+            robust_prune_impl(&graph, s_index, &V, &V_size, a, R, &trace);
+            if (trace_should_cancel(&trace)) break;
 
             // printf("\nV After Robust Prune\n");
             // printArray(V, V_size);
@@ -1368,6 +1511,7 @@ Graph vamana_indexing(DatasetInfo dataset, int L, float a, int R) {
             
             // for every neighbor of random point p'
             for(int j = 0; j < graph.points[s_index].edge_count; j++) {
+                if (trace_should_cancel(&trace)) break;
 
                 // if | neighbor(p') U random point | > R then
                 Point *P_PRIME = &graph.points[graph.points[s_index].edges[j]];
@@ -1387,15 +1531,26 @@ Graph vamana_indexing(DatasetInfo dataset, int L, float a, int R) {
                     add_to_dynamic_array(&new_V, &new_V_size, s_index);
 
                     // run robustPrune(p', new_V, a, R)
-                    robustPrune(&graph, P_PRIME_graph_position, &new_V, &new_V_size, a, R);
+                    robust_prune_impl(&graph, P_PRIME_graph_position, &new_V, &new_V_size,
+                                      a, R, &trace);
+                    if (trace_should_cancel(&trace)) break;
                     
                 } else{
                     // else add to neighbors of p' the random point
+                    int had_edge = edgeExists(P_PRIME, s_index);
                     addEdge(P_PRIME, s_index);
+                    if (!had_edge) {
+                        emit_vamana_event(&trace, &graph, VAMANA_EVENT_EDGE_ADD,
+                                          P_PRIME_graph_position, s_index,
+                                          P_PRIME->edge_count, P_PRIME->edge_count);
+                    }
                 }
             }
             // Traversed to another point of the graph
             i++;
+            trace.completed_points = i;
+            emit_vamana_event(&trace, &graph, VAMANA_EVENT_POINT_DONE, s_index, -1,
+                              graph.points[s_index].edge_count, i);
             free(new_V);
             int* temp = (int*)realloc(V, sizeof(int));
             if(temp == NULL) {
@@ -1417,7 +1572,15 @@ Graph vamana_indexing(DatasetInfo dataset, int L, float a, int R) {
     free(V);
     free(lamda);            
     free(shuffled_point_indexes);
+    if (!trace_should_cancel(&trace)) {
+        emit_vamana_event(&trace, &graph, VAMANA_EVENT_INDEX_DONE, -1, -1, 0,
+                          graph.num_points);
+    }
     return graph;
+}
+
+Graph vamana_indexing(DatasetInfo dataset, int L, float a, int R) {
+    return vamana_indexing_observed(dataset, L, a, R, NULL);
 }
 
 FilteredMethoidList * get_filtered_medoids(Graph *graph, int *t, filterInfo *filterInfo)
@@ -1452,7 +1615,8 @@ FilteredMethoidList * get_filtered_medoids(Graph *graph, int *t, filterInfo *fil
 
     FilteredMethoidList* filteredMedoids = malloc(sizeof(FilteredMethoidList));
 
-    filteredMedoids->metoids = findClosestDataPoints(groupedData,filterInfo,filterInfo->num_filters,*t);
+    filteredMedoids->metoids = findClosestDataPoints(
+        groupedData, filterInfo, filterInfo->num_filters, *t, graph->num_dimensions);
     filteredMedoids->size=filterInfo->num_filters;
 
 
@@ -1478,7 +1642,8 @@ void generate_random_permutation(int *perm, int n) {
 
 
 
-FilteredMedoid* findClosestDataPoints(Point **groupedData, filterInfo *filterInfo, int numCategories, int t) {
+FilteredMedoid* findClosestDataPoints(Point **groupedData, filterInfo *filterInfo,
+                                      int numCategories, int t, int dimensions) {
     FilteredMedoid*closestPoints = malloc(numCategories * sizeof(FilteredMedoid));
     srand(time(NULL)); // Seed for random permutation
 
@@ -1512,7 +1677,7 @@ FilteredMedoid* findClosestDataPoints(Point **groupedData, filterInfo *filterInf
             for (int j = 0; j < groupSize; j++) {
                 if (j == permIndex) continue;
                 float *currentVector = groupedData[cat][j].coordinates;
-                totalDistance += squared_euclidean_distance(permVector, currentVector, 100);
+                totalDistance += squared_euclidean_distance(permVector, currentVector, dimensions);
             }
 
             if (totalDistance < minDistance) {
@@ -1587,6 +1752,7 @@ Graph* stitched_vamana_indexing(DatasetInfo* dataset, int L_small, float a, int 
 
         // Find all the points fo each filter
         filter_dataset[i].num_vectors = dataset->filterInfo.filtersPoints[i].count;
+        filter_dataset[i].num_dimensions = dataset->num_dimensions > 0 ? dataset->num_dimensions : 100;
         filter_dataset[i].datapoints = (DataPoint *)calloc(filter_dataset[i].num_vectors, sizeof(DataPoint));
         if(filter_dataset[i].datapoints == NULL){
             printf("Memory allocation failed filter_dataset.datapoint!\n");
