@@ -4,52 +4,131 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <meta http-equiv="refresh" content="0; url=./optimization-explainer.html">
-  <title>Vamana Indexing — Optimization Walkthrough</title>
-  <style>
-    :root { color-scheme: dark; }
-    body {
-      margin: 0;
-      min-height: 100vh;
-      display: grid;
-      place-items: center;
-      background: #0a1018;
-      color: #e9f0f7;
-      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-    }
-    .card {
-      max-width: 520px;
-      margin: 24px;
-      padding: 28px 32px;
-      border: 1px solid #263648;
-      border-radius: 16px;
-      background: #111b27;
-      text-align: center;
-    }
-    h1 { margin: 0 0 10px; font-size: 22px; }
-    p { margin: 0 0 18px; color: #a1afbd; font-size: 14px; line-height: 1.6; }
-    a {
-      display: inline-block;
-      padding: 10px 18px;
-      border-radius: 10px;
-      border: 1px solid #4bb69a;
-      background: #1b6658;
-      color: #effff9;
-      text-decoration: none;
-      font-weight: 600;
-      font-size: 14px;
-    }
-    a:hover { background: #247966; }
-  </style>
-  <script>
-    window.location.replace("./optimization-explainer.html");
-  </script>
+  <title>Vamana Live 3D Graph Visualizer</title>
+  <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
-  <main class="card">
-    <h1>Vamana Search Optimization Walkthrough</h1>
-    <p>Redirecting to the interactive Vamana greedy-search optimization explainer…</p>
-    <a href="./optimization-explainer.html">Open Walkthrough</a>
-  </main>
+  <div class="app-shell">
+    <main class="viewport-pane" aria-label="Interactive 3D Vamana graph viewport">
+      <canvas id="glCanvas"></canvas>
+      <canvas id="labelCanvas"></canvas>
+
+      <header class="hud-top">
+        <div class="hud-metrics">
+          <span class="hud-title" id="hudProjection">PCA 100D → 3D</span>
+          <span class="hud-sub" id="hudVariance">PC1 — · PC2 — · PC3 — · 500-point slice</span>
+        </div>
+        <div class="hud-fps" id="hudFps">— FPS</div>
+      </header>
+
+      <div class="hud-bottom">
+        <div class="legend-items" aria-label="Graph event color legend">
+          <span class="legend-item"><i class="dot dot-start"></i>Start</span>
+          <span class="legend-item"><i class="dot dot-visited"></i>Visited</span>
+          <span class="legend-item"><i class="dot dot-expand"></i>Expansion</span>
+          <span class="legend-item"><i class="dot dot-prune"></i>Prune candidates</span>
+          <span class="legend-item"><i class="dot dot-rejected"></i>Rejected</span>
+          <span class="legend-item"><i class="dot dot-witness"></i>Witness</span>
+        </div>
+        <div class="hint-shortcuts">Drag orbit · Wheel zoom · Click node · Space pause · N step · H focus · K KNN · C color</div>
+      </div>
+
+      <div class="fallback-banner" id="webglFallback" hidden>
+        <div class="fallback-card">
+          <h2>WebGL2 required for the 3D view</h2>
+          <p>Your browser context does not expose WebGL2. Enable hardware acceleration or run the native Raylib visualizer locally with <code>make visualize</code>.</p>
+        </div>
+      </div>
+    </main>
+
+    <aside class="inspector" aria-label="Vamana indexing controls and node inspector">
+      <div class="inspector-header">
+        <div>
+          <h1>Vamana Live 3D</h1>
+          <p class="param-summary" id="paramSummary">L 100 · α 1.20 · R 30 (15/cat)</p>
+        </div>
+        <div class="header-actions">
+          <a class="repo-link" href="https://github.com/TotoBarbota/Vamana-Indexing" target="_blank" rel="noopener">GitHub</a>
+          <button id="btnRestart" type="button">Restart</button>
+        </div>
+      </div>
+
+      <section class="dataset-bar" aria-label="Dataset and parameters">
+        <div class="dataset-row">
+          <select id="datasetSelect" class="dataset-select" aria-label="Dataset slice">
+            <option value="./data/dummy-500.bin">Dummy 100D (500 pts · 29 cats)</option>
+            <option value="./data/siftsmall-500.bin">SIFT-Small 128D (500 pts · 1 graph)</option>
+          </select>
+          <button id="btnParams" type="button" aria-expanded="false" aria-controls="paramsDrawer">Params</button>
+        </div>
+        <div class="params-drawer" id="paramsDrawer" hidden>
+          <label class="param-field">L<input id="inputL" type="number" min="4" max="200" step="1" value="100"></label>
+          <label class="param-field">R<input id="inputR" type="number" min="4" max="60" step="2" value="30"></label>
+          <label class="param-field">α<input id="inputAlpha" type="number" min="1.0" max="2.5" step="0.1" value="1.2"></label>
+          <label class="param-field">Seed<input id="inputSeed" type="number" min="1" max="99999" step="1" value="42"></label>
+        </div>
+      </section>
+
+      <div class="status-strip">
+        <span class="state-pill" id="statePill" data-state="running">
+          <i class="state-dot"></i>
+          <span id="stateLabel">Running</span>
+        </span>
+        <span class="category-progress" id="categoryProgress">Category — · point 0 / 0</span>
+      </div>
+
+      <section class="control-grid" aria-label="Playback and display controls">
+        <div class="button-row">
+          <button id="btnPause" type="button">Pause</button>
+          <button id="btnSlower" type="button">Slower</button>
+          <button id="btnFaster" type="button">Faster</button>
+          <button id="btnMaxSpeed" type="button">Max</button>
+        </div>
+        <div class="button-row">
+          <button id="btnStep" type="button">Step</button>
+          <button id="btnKnn" type="button" class="active">KNN</button>
+          <button id="btnColorMode" type="button">Categories</button>
+          <button id="btnFocus" type="button" class="active">Focus</button>
+        </div>
+        <div class="delay-meta">
+          <span id="delayLabel">Step delay: 35 ms</span>
+          <button id="btnFollow" type="button" class="active" style="min-height:24px;padding:2px 8px;font-size:11px;">Follow active</button>
+        </div>
+      </section>
+
+      <section class="live-step-box" aria-label="Current indexing step">
+        <div class="section-label">Live step</div>
+        <div class="live-message" id="liveMessage">Loading dataset…</div>
+        <div class="live-sub" id="liveSub">Start #— · step focus ON</div>
+        <div class="progress-track" aria-label="Indexing progress">
+          <div class="progress-fill" id="progressFill"></div>
+        </div>
+      </section>
+
+      <section class="selected-box" aria-label="Selected node details">
+        <div class="section-label">Selected node</div>
+        <div class="selected-head">
+          <span class="selected-id" id="selectedId">#0</span>
+          <span class="selected-meta" id="selectedMeta">category — · degree 0 / 15</span>
+        </div>
+        <div class="knn-summary" id="knnSummary">Exact 5-NN: computing…</div>
+        <div class="knn-chips" id="knnChips"></div>
+        <div class="links-header" id="linksHeader">Outgoing links (0)</div>
+        <div class="links-list" id="linksList"></div>
+      </section>
+
+      <footer class="heat-footer">
+        <div class="section-label" id="colorLegendTitle">Degree heat</div>
+        <div class="heat-bar" id="heatBar"></div>
+        <div class="heat-labels" id="heatLabels">
+          <span>0 links</span>
+          <span id="heatMaxLabel">15 links</span>
+        </div>
+        <div class="graph-totals" id="graphTotals">0 nodes · 0 edges · 0 events</div>
+      </footer>
+    </aside>
+  </div>
+
+  <script type="module" src="./vamana3d.js"></script>
 </body>
 </html>

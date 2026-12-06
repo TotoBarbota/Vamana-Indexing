@@ -3,6 +3,7 @@ testSets/contest-queries-release-1m.bin
 testSets/contest-data-release-1m.bin
 graphs/
 *.bin
+!docs/data/*.bin
 obj/
 stitchedVamana
 recallStitchedVamana

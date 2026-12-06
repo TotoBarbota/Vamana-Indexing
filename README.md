@@ -1,11 +1,11 @@
 # Vamana Indexing — Filtered & Stitched Graph ANN in C
 
 [![C Tests](https://github.com/TotoBarbota/Vamana-Indexing/actions/workflows/test.yml/badge.svg)](https://github.com/TotoBarbota/Vamana-Indexing/actions/workflows/test.yml)
-[![Interactive Walkthrough](https://img.shields.io/badge/Interactive_Walkthrough-GitHub_Pages-1b6658)](https://totobarbota.github.io/Vamana-Indexing/)
+[![Live 3D Web Visualizer](https://img.shields.io/badge/Live_3D_Visualizer-GitHub_Pages-1b6658)](https://totobarbota.github.io/Vamana-Indexing/)
 
-High-performance C implementation of **Vamana**, **Filtered Vamana**, and **Stitched Vamana** approximate nearest-neighbor (ANN) graph indexing with AVX2 SIMD distance computation, cooperative multi-threaded category parallelism, and an interactive **3D Raylib live visualizer**.
+High-performance C implementation of **Vamana**, **Filtered Vamana**, and **Stitched Vamana** approximate nearest-neighbor (ANN) graph indexing with AVX2 SIMD distance computation, cooperative multi-threaded category parallelism, and an interactive **3D live visualizer** (both native Raylib and in-browser WebGL2).
 
-> **Interactive Optimization Walkthrough:** Explore how the `greedy_search` hot path eliminates `O(|Λ| · |V|)` linear scans and quadratic selection sort in [`docs/optimization-explainer.html`](docs/optimization-explainer.html) (or live on [GitHub Pages](https://totobarbota.github.io/Vamana-Indexing/)).
+> **Interactive 3D Browser Demo:** Watch Stitched Vamana construct the graph live in 3D PCA space, step through greedy search and robust pruning, and inspect exact 5-NN overlap directly on **[GitHub Pages](https://totobarbota.github.io/Vamana-Indexing/)** (zero install; powered by real 500-point slices of `dummy-data.bin` and `siftsmall_base.fvecs`).
 
 ---
 
@@ -148,9 +148,11 @@ make visualize
 ├── tests/                     # Check unit tests & graph mocks (15 tests)
 ├── testSets/                  # Bundled 10k 100D dummy dataset, queries, groundtruth, & 128D siftsmall
 ├── docs/
-│   ├── index.html             # GitHub Pages entry redirecting to the optimization explainer
-│   ├── optimization-explainer.html  # Interactive greedy-search before/after walkthrough
-│   └── assets/                # 3D visualizer showcase PNGs
+│   ├── index.html             # Live 3D WebGL2 Stitched Vamana visualizer (GitHub Pages)
+│   ├── styles.css             # Dark instrument styling for the 3D WebGL2 UI
+│   ├── vamana3d.js            # WebGL2 sphere/edge renderer + real Stitched Vamana JS engine
+│   ├── data/                  # Pre-projected 500-pt 100D dummy & 128D siftsmall WebGL2 slices
+│   └── assets/                # Native Raylib 3D visualizer showcase PNGs
 ├── .github/workflows/         # CI unit test & GitHub Pages deployment workflows
 └── Project Analysis.pdf       # Original course design & algorithm analysis report
 ```
