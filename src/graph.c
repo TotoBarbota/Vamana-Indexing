@@ -3,6 +3,7 @@
 #include <math.h>
 #include <float.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <string.h>
 #include <time.h>
 #include <immintrin.h>  // for AVX intrinsics
@@ -20,6 +21,100 @@ typedef struct {
     int completed_points;
     int total_points;
 } VamanaTrace;
+
+typedef struct {
+    float distance;
+    int original_position;
+    int point_index;
+} RankedPoint;
+
+static int compare_ranked_points(const void *left, const void *right) {
+    const RankedPoint *a = (const RankedPoint *)left;
+    const RankedPoint *b = (const RankedPoint *)right;
+    int a_nan = isnan(a->distance);
+    int b_nan = isnan(b->distance);
+    if (a_nan != b_nan) return a_nan ? 1 : -1;
+    if (a->distance < b->distance) return -1;
+    if (a->distance > b->distance) return 1;
+    return (a->original_position > b->original_position) -
+           (a->original_position < b->original_position);
+}
+
+static int reserve_int_array(int **array, int *capacity, int required, int maximum) {
+    if (required <= *capacity) return 1;
+    int new_capacity = *capacity > 0 ? *capacity : 1;
+    while (new_capacity < required) {
+        if (new_capacity > maximum / 2) {
+            new_capacity = maximum;
+            break;
+        }
+        new_capacity *= 2;
+    }
+    if (new_capacity < required) return 0;
+    int *grown = (int *)realloc(*array, (size_t)new_capacity * sizeof(**array));
+    if (!grown) return 0;
+    *array = grown;
+    *capacity = new_capacity;
+    return 1;
+}
+
+typedef struct {
+    int point_index;
+    unsigned char flags;
+    unsigned char occupied;
+} GreedyMembershipSlot;
+
+static size_t greedy_membership_hash(int point_index) {
+    uint32_t value = (uint32_t)point_index;
+    value ^= value >> 16;
+    value *= UINT32_C(0x7feb352d);
+    value ^= value >> 15;
+    value *= UINT32_C(0x846ca68b);
+    value ^= value >> 16;
+    return (size_t)value;
+}
+
+static GreedyMembershipSlot *find_greedy_membership_slot(
+    GreedyMembershipSlot *slots, size_t capacity, int point_index) {
+    size_t at = greedy_membership_hash(point_index) & (capacity - 1);
+    while (slots[at].occupied && slots[at].point_index != point_index)
+        at = (at + 1) & (capacity - 1);
+    return &slots[at];
+}
+
+static int grow_greedy_membership(GreedyMembershipSlot **slots, size_t *capacity) {
+    if (*capacity > SIZE_MAX / 2 / sizeof(**slots)) return 0;
+    size_t new_capacity = *capacity * 2;
+    GreedyMembershipSlot *grown = (GreedyMembershipSlot *)calloc(
+        new_capacity, sizeof(*grown));
+    if (!grown) return 0;
+    for (size_t i = 0; i < *capacity; i++) {
+        if (!(*slots)[i].occupied) continue;
+        GreedyMembershipSlot *slot = find_greedy_membership_slot(
+            grown, new_capacity, (*slots)[i].point_index);
+        *slot = (*slots)[i];
+    }
+    free(*slots);
+    *slots = grown;
+    *capacity = new_capacity;
+    return 1;
+}
+
+static GreedyMembershipSlot *get_greedy_membership_slot(
+    GreedyMembershipSlot **slots, size_t *capacity, size_t *used, int point_index) {
+    GreedyMembershipSlot *slot = find_greedy_membership_slot(
+        *slots, *capacity, point_index);
+    if (slot->occupied) return slot;
+    if (*used >= *capacity - *capacity / 3) {
+        if (!grow_greedy_membership(slots, capacity)) return NULL;
+        slot = find_greedy_membership_slot(*slots, *capacity, point_index);
+    }
+    slot->point_index = point_index;
+    slot->flags = 0;
+    slot->occupied = 1;
+    (*used)++;
+    return slot;
+}
 
 static int trace_point_id(const Graph *graph, int local_index) {
     if (!graph || local_index < 0 || local_index >= graph->num_points) return -1;
@@ -401,39 +496,24 @@ void swap_float(float *a, float *b) {
  * @param Xq The query point.
  */
 void sort_array(Graph *graph, int *array, int array_size, float *Xq) {
-    // Create an array to hold distances
-    float *distances = (float *)malloc(array_size * sizeof(float));
-    if (distances == NULL) {
+    if (array_size < 2) return;
+    RankedPoint local_ranked[32];
+    RankedPoint *ranked = array_size <= 32 ? local_ranked :
+        (RankedPoint *)malloc((size_t)array_size * sizeof(*ranked));
+    if (ranked == NULL) {
         perror("Failed to allocate memory for distances");
         exit(EXIT_FAILURE);
     }
-
-    // Calculate distances for each index in array and store in distances array
     for (int i = 0; i < array_size; i++) {
-        int point_index = array[i];
-        Point *point = &graph->points[point_index];
-        distances[i] = squared_euclidean_distance(point->coordinates, Xq, graph->num_dimensions);
+        Point *point = &graph->points[array[i]];
+        ranked[i].distance = squared_euclidean_distance(
+            point->coordinates, Xq, graph->num_dimensions);
+        ranked[i].original_position = i;
+        ranked[i].point_index = array[i];
     }
-
-    // Sort both the distances and indexes arrays using a basic selection sort
-    for (int i = 0; i < array_size - 1; i++) {
-        int min_idx = i;
-        for (int j = i + 1; j < array_size; j++) {
-            if (distances[j] < distances[min_idx]) {
-                min_idx = j;
-            }
-        }
-        
-        // Swap distances
-        swap_float(&distances[i], &distances[min_idx]);
-        
-        // Swap corresponding indexes in the array
-        swap(&array[i], &array[min_idx]);
-    }
-
-    // Free the temporary distances array
-    free(distances);
-
+    qsort(ranked, (size_t)array_size, sizeof(*ranked), compare_ranked_points);
+    for (int i = 0; i < array_size; i++) array[i] = ranked[i].point_index;
+    if (ranked != local_ranked) free(ranked);
 }
 
 int sort_array_based_on_dataset(DatasetInfo *dataset, int *array, int array_size, float *Xq) {
@@ -1320,83 +1400,124 @@ void robustPrune(Graph *graph, int p_index, int **V, int *V_size, float a, int R
 static void greedy_search_impl(Graph *graph, float *Xq, int start_index, int **V, int *V_size,
                                int **Lamda, int *Lamda_size, int L, VamanaTrace *trace) {
 
-    // Allocate initial space for V and Lamda
-    *V = (int *)malloc(sizeof(int));
+    if (L < 0) L = 0;
+    int maximum = graph->num_points > 0 ? graph->num_points : 1;
+    int initial_capacity = L > 16 ? 16 : (L > 0 ? L : 1);
+    if (initial_capacity > maximum) initial_capacity = maximum;
+    enum { GREEDY_VISITED = 1, GREEDY_IN_LAMDA = 2 };
+    size_t membership_capacity = 16;
+    size_t membership_used = 0;
+    GreedyMembershipSlot *membership = (GreedyMembershipSlot *)calloc(
+        membership_capacity, sizeof(*membership));
+    *V = (int *)malloc((size_t)initial_capacity * sizeof(**V));
+    *Lamda = (int *)malloc((size_t)initial_capacity * sizeof(**Lamda));
+    int V_capacity = initial_capacity;
+    int Lamda_capacity = initial_capacity;
     *V_size = 0;
-    *Lamda = (int *)malloc(sizeof(int));
     *Lamda_size = 0;
+    if (!membership || !*V || !*Lamda) {
+        fprintf(stderr, "Memory allocation failed during greedy search.\n");
+        free(membership);
+        free(*V);
+        free(*Lamda);
+        *V = NULL;
+        *Lamda = NULL;
+        return;
+    }
 
-    // Initialize Lamda with the start point
-    add_to_dynamic_array(Lamda, Lamda_size, start_index);
+    if (start_index >= 0 && start_index < graph->num_points) {
+        (*Lamda)[(*Lamda_size)++] = start_index;
+        GreedyMembershipSlot *slot = get_greedy_membership_slot(
+            &membership, &membership_capacity, &membership_used, start_index);
+        if (!slot) {
+            fprintf(stderr, "Memory allocation failed during greedy search.\n");
+            free(membership);
+            free(*V);
+            free(*Lamda);
+            *V = NULL;
+            *Lamda = NULL;
+            *V_size = 0;
+            *Lamda_size = 0;
+            return;
+        }
+        slot->flags |= GREEDY_IN_LAMDA;
+    }
 
-    // Create an int array that contains points that are in Lamda but not in V
-    int *Lamda_minus_V;
-    int Lamda_minus_V_size = 0;
-    Lamda_minus_V = get_the_difference(*Lamda, *Lamda_size, *V, *V_size, &Lamda_minus_V_size);
-
-
-    // for every point in Lamda_minus_V
-    // calculate the distance from xq to that point
-    // the one that is closest is p*
-    // Take P* 's   Neighbors and add them to Lamda
-    // Take P* and add it to V
-
-    // Main loop: Continue until Lamda_minus_V is empty
-    while (Lamda_minus_V_size > 0) {
+    // The membership index avoids rebuilding Lamda\V and linearly searching both sets.
+    for (;;) {
         if (trace_should_cancel(trace)) break;
-        // Select the point p* from Lamda_minus_V that is closest to the query point Xq
         int closest_index = -1;
         float min_distance = FLT_MAX;
-        for (int i = 0; i < Lamda_minus_V_size; i++) {
+        int frontier_size = 0;
+        for (int i = 0; i < *Lamda_size; i++) {
             if (trace_should_cancel(trace)) break;
-            int current_index = Lamda_minus_V[i];
-            // printf("Current index: %d\n", current_index);
-            float distance = squared_euclidean_distance(graph->points[current_index].coordinates, Xq, graph->num_dimensions);
+            int current_index = (*Lamda)[i];
+            GreedyMembershipSlot *slot = find_greedy_membership_slot(
+                membership, membership_capacity, current_index);
+            if (slot->flags & GREEDY_VISITED) continue;
+            frontier_size++;
+            float distance = squared_euclidean_distance(
+                graph->points[current_index].coordinates, Xq, graph->num_dimensions);
             if (distance < min_distance) {
                 min_distance = distance;
                 closest_index = current_index;
             }
         }
-        if (trace_should_cancel(trace)) break;
+        if (trace_should_cancel(trace) || closest_index < 0) break;
         Point *p_star = &graph->points[closest_index];
         emit_vamana_event(trace, graph, VAMANA_EVENT_SEARCH_VISIT,
                           trace ? trace->current_point : -1, closest_index,
-                          Lamda_minus_V_size, *V_size + 1);
+                          frontier_size, *V_size + 1);
         if (trace_should_cancel(trace)) break;
 
-        // Add p* position to V
-        // add_to_dynamic_array(V, V_size, p_star->index);
-        add_to_dynamic_array(V, V_size, closest_index);
+        if (!reserve_int_array(V, &V_capacity, *V_size + 1, maximum)) {
+            fprintf(stderr, "Memory allocation failed during greedy search.\n");
+            break;
+        }
+        GreedyMembershipSlot *visited_slot = find_greedy_membership_slot(
+            membership, membership_capacity, closest_index);
+        (*V)[(*V_size)++] = closest_index;
+        visited_slot->flags |= GREEDY_VISITED;
 
-
-        // Add the neighbors of p* to Lamda
+        int allocation_failed = 0;
         for (int i = 0; i < p_star->edge_count; i++) {
             if (trace_should_cancel(trace)) break;
             int neighbor_index = p_star->edges[i];
-            add_to_dynamic_array(Lamda, Lamda_size, neighbor_index);
+            if (neighbor_index < 0 || neighbor_index >= graph->num_points) continue;
+            GreedyMembershipSlot *slot = find_greedy_membership_slot(
+                membership, membership_capacity, neighbor_index);
+            if (slot->occupied && (slot->flags & GREEDY_IN_LAMDA)) continue;
+            if (!reserve_int_array(Lamda, &Lamda_capacity, *Lamda_size + 1, maximum)) {
+                allocation_failed = 1;
+                break;
+            }
+            slot = get_greedy_membership_slot(
+                &membership, &membership_capacity, &membership_used, neighbor_index);
+            if (!slot) {
+                allocation_failed = 1;
+                break;
+            }
+            (*Lamda)[(*Lamda_size)++] = neighbor_index;
+            slot->flags |= GREEDY_IN_LAMDA;
+        }
+        if (allocation_failed) {
+            fprintf(stderr, "Memory allocation failed during greedy search.\n");
+            break;
         }
         if (trace_should_cancel(trace)) break;
 
-        // Check if |Lamda| > L
         if (*Lamda_size > L) {
-            // Update Lamda to contain the L closest points to Xq
+            int old_size = *Lamda_size;
             sort_array(graph, *Lamda, *Lamda_size, Xq);
-            int *temp = *Lamda;
-            *Lamda_size = L;
-            *Lamda = (int *)realloc(*Lamda, L * sizeof(int));
-            if(*Lamda == NULL) {
-                printf("Memory reallocation failed!\n");
-                *Lamda = temp;
+            for (int i = L; i < old_size; i++) {
+                GreedyMembershipSlot *slot = find_greedy_membership_slot(
+                    membership, membership_capacity, (*Lamda)[i]);
+                slot->flags &= (unsigned char)~GREEDY_IN_LAMDA;
             }
+            *Lamda_size = L;
         }
-        
-        // Update Lamda_minus_V
-        free(Lamda_minus_V);
-        Lamda_minus_V = NULL;
-        Lamda_minus_V = get_the_difference(*Lamda, *Lamda_size, *V, *V_size, &Lamda_minus_V_size);
-
     }
-    free(Lamda_minus_V);
+    free(membership);
 }
 
 void greedy_search(Graph *graph, float *Xq, int start_index, int **V, int *V_size,
