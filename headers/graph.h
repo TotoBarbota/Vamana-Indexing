@@ -83,6 +83,13 @@ void robustPrune(Graph *graph, int p_index, int **V, int *V_size, float a, int R
 void greedy_search(Graph *graph, float *Xq, int start_index, int **V, int *V_size, int **Lamda, int *Lamda_size, int L);
 Graph vamana_indexing(DatasetInfo dataset, int L, float a, int R);
 Graph vamana_indexing_observed(DatasetInfo dataset, int L, float a, int R, GraphObserver *observer);
+
+typedef struct VertexLocks VertexLocks;
+VertexLocks *vertex_locks_create(int num_points);
+void vertex_locks_destroy(VertexLocks *locks);
+Graph vamana_prepare_graph_seeded(DatasetInfo dataset, int R, uint64_t seed, int *out_medoid, int **out_perm);
+void vamana_index_point_locked(Graph *graph, int s_index, int medoid_index, int L, float a, int R, VertexLocks *locks);
+Graph vamana_indexing_fast(DatasetInfo dataset, int L, float a, int R, uint64_t seed);
 Graph* stitched_vamana_indexing(DatasetInfo* dataset, int L_small, float a, int R_small);
 int calculate_medoid(Graph *graph, int *sample_point_indexes, int num_sample_points);
 FilteredMethoidList * get_filtered_medoids(Graph *graph, int *t, filterInfo *filterInfo);

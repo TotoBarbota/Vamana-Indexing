@@ -3,13 +3,13 @@
 #include <string.h>
 #include <unistd.h>
 #include <time.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 
 #include "../headers/dataset.h"
 #include "../headers/graph.h"
 #include "../headers/threadFunctions.h"
 #include "../headers/recallFunctions.h"
-
-#define NUM_THREADS 4
 
 int main(int argc, char *argv[]) {
 
@@ -77,7 +77,7 @@ int main(int argc, char *argv[]) {
     }
 
     // Check if all required arguments are provided
-    if (!base_file_name || !graph_file_name || !query_file_name || !groundtruth_file_name || k == -1 || L == -1 || a == -1 || R == -1 || t == -1) {
+    if (!base_file_name || !graph_file_name || !query_file_name || !groundtruth_file_name || k == -1 || L == -1 || a == -1 || R == -1 || t <= 0) {
         fprintf(stderr, "Error: Missing required arguments.\n");
         fprintf(stderr, "Usage: %s -b base_file_name --graph graph_file_name -q query_file_name -g groundtruth_file_name -k (int k) -L (int L) -R (int R) -t (int t)\n", argv[0]);
         return 1;
@@ -135,32 +135,33 @@ int main(int argc, char *argv[]) {
     }
 
     // Initialise the graphs
-    Graph* stitchedGraphs;
-    
+    Graph* stitchedGraphs = NULL;
     int stitchedGraphs_count = 0;
-    char new_graph_file_name[100];
-    snprintf(new_graph_file_name, sizeof(new_graph_file_name), "%s_R%d_L%d_a%.2f_#%d.bin", 
-            "graphs/stitchedGraph", R, L, a, dataSet->num_vectors);
     int Rsmall = R/2;
-    if(access(graph_file_name, F_OK) == -1){
-        graph_file_name = new_graph_file_name;
-    }
 
-    if (access(new_graph_file_name, F_OK) == -1) {
-        stitchedGraphs_count = dataSet->filterInfo.num_filters;
-        stitchedGraphs = (Graph *)malloc(stitchedGraphs_count * sizeof(Graph));
-        time_t start_vamana = time(NULL);
-        stitchedGraphs = threadStitchedVamanaIndexing(dataSet, L, a, Rsmall, NUM_THREADS, resultFile);
-        time_t end_vamana = time(NULL);
-        writeGraphs(stitchedGraphs, stitchedGraphs_count, new_graph_file_name);
-        double time_vamana = difftime(end_vamana, start_vamana);
-        printf("Time to create graphs: %.3f seconds\n", time_vamana);
+    if (access(graph_file_name, F_OK) == 0) {
+        stitchedGraphs = readGraphs(graph_file_name, &stitchedGraphs_count);
+    } else {
+        char new_graph_file_name[256];
+        snprintf(new_graph_file_name, sizeof(new_graph_file_name), "%s_R%d_L%d_a%.2f_#%d.bin",
+                 graph_file_name, R, L, a, dataSet->num_vectors);
+        if (access(new_graph_file_name, F_OK) == -1) {
+            stitchedGraphs_count = dataSet->filterInfo.num_filters;
+            time_t start_vamana = time(NULL);
+            stitchedGraphs = threadStitchedVamanaIndexing(dataSet, L, a, Rsmall, t, resultFile);
+            time_t end_vamana = time(NULL);
+            mkdir("graphs", 0755);
+            writeGraphs(stitchedGraphs, stitchedGraphs_count, new_graph_file_name);
+            double time_vamana = difftime(end_vamana, start_vamana);
+            printf("Time to create graphs: %.3f seconds\n", time_vamana);
+        } else {
+            stitchedGraphs = readGraphs(new_graph_file_name, &stitchedGraphs_count);
+        }
     }
-    stitchedGraphs = readGraphs(new_graph_file_name, &stitchedGraphs_count);
     
     // ============ RECALL AFTER VAMANA INDEXING ============= //
 
-    calculateRecallStitched(dataSet, querySet, groundTruthSet, stitchedGraphs, stitchedGraphs_count, L, k, NUM_THREADS, resultFile);
+    calculateRecallStitched(dataSet, querySet, groundTruthSet, stitchedGraphs, stitchedGraphs_count, L, k, t, resultFile);
 
     // ============== FREE MEMORY ================= //
     

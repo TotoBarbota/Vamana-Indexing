@@ -3,6 +3,8 @@
 #include <string.h>
 #include <unistd.h>
 #include <time.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 
 #include "../headers/dataset.h"
 #include "../headers/graph.h"
@@ -72,11 +74,10 @@ int main(int argc, char *argv[]) {
 
     int num_of_graphs = dataSet->filterInfo.num_filters;
     int Rsmall = R/2;
-    Graph* graph = (Graph *)malloc(num_of_graphs * sizeof(Graph));
 
     double startVamana = get_current_time();
 
-    graph = threadStitchedVamanaIndexing(dataSet, L, a, Rsmall, numOfThreads, resultFile);
+    Graph* graph = threadStitchedVamanaIndexing(dataSet, L, a, Rsmall, numOfThreads, resultFile);
     printf("---------------------------------------------\n");
     double time_vamana = get_elapsed_time(startVamana);
 
@@ -84,6 +85,7 @@ int main(int argc, char *argv[]) {
     snprintf(graph_file_name, sizeof(graph_file_name), "%s_R%d_L%d_a%.2f_#%d.bin", 
             "graphs/stitchedGraph", R, L, a, dataSet->num_vectors);
 
+    mkdir("graphs", 0755);
     writeGraphs(graph, num_of_graphs, graph_file_name);
 
     for(int i = 0; i < num_of_graphs; i++){

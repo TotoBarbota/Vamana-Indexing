@@ -1,7 +1,9 @@
 #include <check.h>
 #include <stdlib.h>
+#include <math.h>
 #include "../headers/graph.h"
 #include "../headers/structs.h"
+#include "../headers/threadFunctions.h"
 #include "../mocks/graph_mock.c"
 
 START_TEST(test_initialise_graph)
@@ -312,6 +314,117 @@ START_TEST(test_squared_euclidean_distance)
 }
 END_TEST
 
+START_TEST(test_greedy_search_basic)
+{
+    Graph* graph = create_graph();
+    float Xq[100];
+    for (int j = 0; j < 100; j++) {
+        Xq[j] = j * 3 * 0.1f;
+    }
+
+    int *V = NULL;
+    int *Lamda = NULL;
+    int V_size = 0;
+    int Lamda_size = 0;
+
+    greedy_search(graph, Xq, 0, &V, &V_size, &Lamda, &Lamda_size, 4);
+
+    ck_assert_ptr_ne(V, NULL);
+    ck_assert_ptr_ne(Lamda, NULL);
+    ck_assert_int_gt(V_size, 0);
+    ck_assert_int_gt(Lamda_size, 0);
+    ck_assert_int_le(Lamda_size, 4);
+    ck_assert_int_eq(Lamda[0], 3);
+
+    for (int i = 0; i < V_size; i++) {
+        ck_assert_int_ge(V[i], 0);
+        ck_assert_int_lt(V[i], graph->num_points);
+        for (int j = i + 1; j < V_size; j++) {
+            ck_assert_int_ne(V[i], V[j]);
+        }
+    }
+    for (int i = 0; i < Lamda_size; i++) {
+        ck_assert_int_ge(Lamda[i], 0);
+        ck_assert_int_lt(Lamda[i], graph->num_points);
+        for (int j = i + 1; j < Lamda_size; j++) {
+            ck_assert_int_ne(Lamda[i], Lamda[j]);
+        }
+    }
+
+    free(V);
+    free(Lamda);
+    free_graph(*graph);
+    free(graph);
+}
+END_TEST
+
+START_TEST(test_stitched_vamana_parallel_invariants)
+{
+    const int cat_sizes[6] = {200, 40, 25, 15, 10, 5};
+    const int num_filters = 6;
+    const int dims = 16;
+    const int R_small = 12;
+    const int L_small = 24;
+    int total_vectors = 0;
+    for (int c = 0; c < num_filters; c++) total_vectors += cat_sizes[c];
+
+    DatasetInfo dataset = {0};
+    dataset.num_vectors = total_vectors;
+    dataset.num_dimensions = dims;
+    dataset.datapoints = (DataPoint *)calloc((size_t)total_vectors, sizeof(DataPoint));
+    dataset.filterInfo.num_filters = num_filters;
+    dataset.filterInfo.filtersPoints = (filterPoint *)calloc((size_t)num_filters, sizeof(filterPoint));
+
+    int idx = 0;
+    for (int c = 0; c < num_filters; c++) {
+        dataset.filterInfo.filtersPoints[c].filter_index = c * 3;
+        dataset.filterInfo.filtersPoints[c].count = cat_sizes[c];
+        dataset.filterInfo.filtersPoints[c].point_indexes = (int *)malloc((size_t)cat_sizes[c] * sizeof(int));
+        for (int k = 0; k < cat_sizes[c]; k++) {
+            dataset.filterInfo.filtersPoints[c].point_indexes[k] = idx;
+            dataset.datapoints[idx].point_index = idx;
+            dataset.datapoints[idx].category = c * 3;
+            dataset.datapoints[idx].timestamp = 0.0f;
+            dataset.datapoints[idx].vectors = (float *)malloc((size_t)dims * sizeof(float));
+            for (int d = 0; d < dims; d++) {
+                dataset.datapoints[idx].vectors[d] = sinf((float)(idx * 7 + d * 13)) + (float)k * 0.05f;
+            }
+            idx++;
+        }
+    }
+
+    srand(42);
+    Graph *graphs = threadStitchedVamanaIndexing(&dataset, L_small, 1.2f, R_small, 4, NULL);
+    ck_assert_ptr_ne(graphs, NULL);
+
+    for (int c = 0; c < num_filters; c++) {
+        ck_assert_int_eq(graphs[c].num_points, cat_sizes[c]);
+        ck_assert_int_eq(graphs[c].num_dimensions, dims);
+        for (int p = 0; p < graphs[c].num_points; p++) {
+            int ec = graphs[c].points[p].edge_count;
+            ck_assert_int_ge(ec, 0);
+            ck_assert_int_le(ec, R_small);
+            for (int e = 0; e < ec; e++) {
+                int target = graphs[c].points[p].edges[e];
+                ck_assert_int_ge(target, 0);
+                ck_assert_int_lt(target, graphs[c].num_points);
+                ck_assert_int_ne(target, p);
+                for (int e2 = e + 1; e2 < ec; e2++) {
+                    ck_assert_int_ne(target, graphs[c].points[p].edges[e2]);
+                }
+            }
+        }
+        free_graph(graphs[c]);
+    }
+    free(graphs);
+    for (int c = 0; c < num_filters; c++) {
+        free(dataset.filterInfo.filtersPoints[c].point_indexes);
+    }
+    free(dataset.filterInfo.filtersPoints);
+    free(dataset.datapoints);
+}
+END_TEST
+
 Suite* graph_suite(void)
 {
     Suite* s = suite_create("graph_suite");
@@ -330,6 +443,8 @@ Suite* graph_suite(void)
     tcase_add_test(c_core, test_get_the_difference);
     tcase_add_test(c_core, test_arrayContains);
     tcase_add_test(c_core, test_squared_euclidean_distance);
+    tcase_add_test(c_core, test_greedy_search_basic);
+    tcase_add_test(c_core, test_stitched_vamana_parallel_invariants);
 
 
 

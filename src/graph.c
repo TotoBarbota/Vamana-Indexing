@@ -8,7 +8,6 @@
 #include <time.h>
 #include <immintrin.h>  // for AVX intrinsics
 #include <pthread.h>
-#include <immintrin.h>  // for AVX intrinsics
 
 #include "../headers/graph.h"
 #include "../headers/dataset.h"
@@ -114,6 +113,57 @@ static GreedyMembershipSlot *get_greedy_membership_slot(
     slot->occupied = 1;
     (*used)++;
     return slot;
+}
+
+static uint64_t splitmix64_next(uint64_t *state) {
+    uint64_t z = (*state += UINT64_C(0x9e3779b97f4a7c15));
+    z = (z ^ (z >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)) * UINT64_C(0x94d049bb133111eb);
+    return z ^ (z >> 31);
+}
+
+struct VertexLocks {
+    pthread_mutex_t *mutexes;
+    int mask;
+    int count;
+};
+
+VertexLocks *vertex_locks_create(int num_points) {
+    int target = num_points > 0 ? num_points : 1;
+    if (target > 4096) target = 4096;
+    int size = 1;
+    while (size < target) size <<= 1;
+
+    VertexLocks *locks = (VertexLocks *)malloc(sizeof(*locks));
+    if (!locks) return NULL;
+    locks->mutexes = (pthread_mutex_t *)malloc((size_t)size * sizeof(*locks->mutexes));
+    if (!locks->mutexes) {
+        free(locks);
+        return NULL;
+    }
+    locks->count = size;
+    locks->mask = size - 1;
+    for (int i = 0; i < size; i++) {
+        pthread_mutex_init(&locks->mutexes[i], NULL);
+    }
+    return locks;
+}
+
+void vertex_locks_destroy(VertexLocks *locks) {
+    if (!locks) return;
+    for (int i = 0; i < locks->count; i++) {
+        pthread_mutex_destroy(&locks->mutexes[i]);
+    }
+    free(locks->mutexes);
+    free(locks);
+}
+
+static inline void lock_vertex(VertexLocks *locks, int u) {
+    if (locks) pthread_mutex_lock(&locks->mutexes[u & locks->mask]);
+}
+
+static inline void unlock_vertex(VertexLocks *locks, int u) {
+    if (locks) pthread_mutex_unlock(&locks->mutexes[u & locks->mask]);
 }
 
 static int trace_point_id(const Graph *graph, int local_index) {
@@ -1325,7 +1375,7 @@ static void robust_prune_impl(Graph *graph, int p_index, int **V, int *V_size, f
         if (trace_should_cancel(trace)) return;
 
         // set as P* the closest point in V to p
-        int min_distance = INF;
+        float min_distance = FLT_MAX;
         int min_index = -1;
         for (int i = 0; i < *V_size; i++) {
             if (trace_should_cancel(trace)) return;
@@ -1336,6 +1386,7 @@ static void robust_prune_impl(Graph *graph, int p_index, int **V, int *V_size, f
                 min_index = i;
             }
         }
+        if (min_index < 0) break;
     
         if((*V)[min_index] != p_index){
             int selected_candidate = (*V)[min_index];
@@ -1398,7 +1449,8 @@ void robustPrune(Graph *graph, int p_index, int **V, int *V_size, float a, int R
  * @param L The limit on the number of points to consider.
  */
 static void greedy_search_impl(Graph *graph, float *Xq, int start_index, int **V, int *V_size,
-                               int **Lamda, int *Lamda_size, int L, VamanaTrace *trace) {
+                               int **Lamda, int *Lamda_size, int L, VamanaTrace *trace,
+                               VertexLocks *locks) {
 
     if (L < 0) L = 0;
     int maximum = graph->num_points > 0 ? graph->num_points : 1;
@@ -1479,10 +1531,29 @@ static void greedy_search_impl(Graph *graph, float *Xq, int start_index, int **V
         (*V)[(*V_size)++] = closest_index;
         visited_slot->flags |= GREEDY_VISITED;
 
+        int stack_edges[256];
+        int *local_edges = stack_edges;
+        int local_edge_count = 0;
+        if (locks) {
+            lock_vertex(locks, closest_index);
+            local_edge_count = p_star->edge_count;
+            if (local_edge_count > 256) {
+                local_edges = (int *)malloc((size_t)local_edge_count * sizeof(int));
+                if (!local_edges) local_edge_count = 0;
+            }
+            if (local_edge_count > 0) {
+                memcpy(local_edges, p_star->edges, (size_t)local_edge_count * sizeof(int));
+            }
+            unlock_vertex(locks, closest_index);
+        } else {
+            local_edges = p_star->edges;
+            local_edge_count = p_star->edge_count;
+        }
+
         int allocation_failed = 0;
-        for (int i = 0; i < p_star->edge_count; i++) {
+        for (int i = 0; i < local_edge_count; i++) {
             if (trace_should_cancel(trace)) break;
-            int neighbor_index = p_star->edges[i];
+            int neighbor_index = local_edges[i];
             if (neighbor_index < 0 || neighbor_index >= graph->num_points) continue;
             GreedyMembershipSlot *slot = find_greedy_membership_slot(
                 membership, membership_capacity, neighbor_index);
@@ -1499,6 +1570,9 @@ static void greedy_search_impl(Graph *graph, float *Xq, int start_index, int **V
             }
             (*Lamda)[(*Lamda_size)++] = neighbor_index;
             slot->flags |= GREEDY_IN_LAMDA;
+        }
+        if (locks && local_edges != stack_edges) {
+            free(local_edges);
         }
         if (allocation_failed) {
             fprintf(stderr, "Memory allocation failed during greedy search.\n");
@@ -1522,7 +1596,283 @@ static void greedy_search_impl(Graph *graph, float *Xq, int start_index, int **V
 
 void greedy_search(Graph *graph, float *Xq, int start_index, int **V, int *V_size,
                    int **Lamda, int *Lamda_size, int L) {
-    greedy_search_impl(graph, Xq, start_index, V, V_size, Lamda, Lamda_size, L, NULL);
+    greedy_search_impl(graph, Xq, start_index, V, V_size, Lamda, Lamda_size, L, NULL, NULL);
+}
+
+/**
+ * Pure-compute robust prune: ranks candidates by distance to p_index once and sweeps
+ * in distance order without reallocations or redundant distance recalculations.
+ */
+static int compute_pruned_neighbors(const Graph *graph, int p_index,
+                                    const int *candidates, int cand_count,
+                                    float a, int R, int *out_edges) {
+    if (!graph || p_index < 0 || p_index >= graph->num_points || R <= 0 || cand_count <= 0) {
+        return 0;
+    }
+
+    RankedPoint local_ranked[256];
+    RankedPoint *ranked = cand_count <= 256 ? local_ranked :
+        (RankedPoint *)malloc((size_t)cand_count * sizeof(*ranked));
+    if (!ranked) return 0;
+
+    float *p_coords = graph->points[p_index].coordinates;
+    int dims = graph->num_dimensions;
+    int unique_count = 0;
+    for (int i = 0; i < cand_count; i++) {
+        int cand = candidates[i];
+        if (cand < 0 || cand >= graph->num_points || cand == p_index) continue;
+        ranked[unique_count].distance = squared_euclidean_distance(
+            p_coords, graph->points[cand].coordinates, dims);
+        ranked[unique_count].original_position = unique_count;
+        ranked[unique_count].point_index = cand;
+        unique_count++;
+    }
+    if (unique_count == 0) {
+        if (ranked != local_ranked) free(ranked);
+        return 0;
+    }
+
+    qsort(ranked, (size_t)unique_count, sizeof(*ranked), compare_ranked_points);
+
+    unsigned char local_active[256];
+    unsigned char *active = unique_count <= 256 ? local_active :
+        (unsigned char *)malloc((size_t)unique_count * sizeof(*active));
+    if (!active) {
+        if (ranked != local_ranked) free(ranked);
+        return 0;
+    }
+    memset(active, 1, (size_t)unique_count);
+
+    int out_count = 0;
+    for (int i = 0; i < unique_count; i++) {
+        if (!active[i]) continue;
+        int p_star_idx = ranked[i].point_index;
+        out_edges[out_count++] = p_star_idx;
+        if (out_count >= R) break;
+
+        float *p_star_coords = graph->points[p_star_idx].coordinates;
+        for (int j = i + 1; j < unique_count; j++) {
+            if (!active[j]) continue;
+            int p_prime_idx = ranked[j].point_index;
+            if (p_prime_idx == p_star_idx) {
+                active[j] = 0;
+                continue;
+            }
+            float d_star_prime = squared_euclidean_distance(
+                p_star_coords, graph->points[p_prime_idx].coordinates, dims);
+            if (a * d_star_prime <= ranked[j].distance) {
+                active[j] = 0;
+            }
+        }
+    }
+
+    if (active != local_active) free(active);
+    if (ranked != local_ranked) free(ranked);
+    return out_count;
+}
+
+Graph vamana_prepare_graph_seeded(DatasetInfo dataset, int R, uint64_t seed,
+                                  int *out_medoid, int **out_perm) {
+    int dimensions = dataset.num_dimensions > 0 ? dataset.num_dimensions : 100;
+    int base_num_points = dataset.num_vectors;
+    uint64_t rng = seed ? seed : UINT64_C(0x9e3779b97f4a7c15);
+
+    Graph graph;
+    memset(&graph, 0, sizeof(graph));
+    graph.num_points = base_num_points;
+    graph.num_dimensions = dimensions;
+    graph.points = base_num_points > 0
+        ? (Point *)malloc((size_t)base_num_points * sizeof(Point))
+        : NULL;
+    if (base_num_points > 0 && !graph.points) {
+        perror("Memory allocation failed preparing Vamana graph");
+        exit(EXIT_FAILURE);
+    }
+
+    int edge_cap = R > 0 ? R : 1;
+    int temp_max_edges = R > 0 ? R : 0;
+    if (base_num_points <= temp_max_edges) {
+        temp_max_edges = base_num_points > 0 ? base_num_points - 1 : 0;
+    }
+
+    for (int i = 0; i < base_num_points; i++) {
+        graph.points[i].index = dataset.datapoints[i].point_index;
+        graph.points[i].category = dataset.datapoints[i].category;
+        graph.points[i].coordinates = &dataset.datapoints[i].vectors[0];
+        graph.points[i].edges = (int *)malloc((size_t)edge_cap * sizeof(int));
+        if (!graph.points[i].edges) {
+            perror("Memory allocation failed for graph edges");
+            exit(EXIT_FAILURE);
+        }
+        graph.points[i].edge_count = 0;
+
+        if (base_num_points <= 1 || temp_max_edges <= 0) continue;
+
+        if (temp_max_edges >= base_num_points - 1) {
+            for (int k = 0; k < base_num_points && graph.points[i].edge_count < temp_max_edges; k++) {
+                if (k == i) continue;
+                graph.points[i].edges[graph.points[i].edge_count++] = k;
+            }
+        } else {
+            while (graph.points[i].edge_count < temp_max_edges) {
+                int edge = (int)(splitmix64_next(&rng) % (uint64_t)base_num_points);
+                if (edge != i && !arrayContains(graph.points[i].edges,
+                                                graph.points[i].edge_count, edge)) {
+                    graph.points[i].edges[graph.points[i].edge_count++] = edge;
+                }
+            }
+        }
+    }
+
+    int medoid = base_num_points > 0
+        ? (int)(splitmix64_next(&rng) % (uint64_t)base_num_points)
+        : -1;
+    graph.medoid = medoid;
+    if (out_medoid) *out_medoid = medoid;
+
+    if (out_perm) {
+        if (base_num_points <= 1 || base_num_points < R || R <= 0) {
+            *out_perm = NULL;
+        } else {
+            int *perm = (int *)malloc((size_t)base_num_points * sizeof(int));
+            if (!perm) {
+                perror("Memory allocation failed for Vamana permutation");
+                exit(EXIT_FAILURE);
+            }
+            for (int i = 0; i < base_num_points; i++) perm[i] = i;
+            for (int i = base_num_points - 1; i > 0; i--) {
+                int j = (int)(splitmix64_next(&rng) % (uint64_t)(i + 1));
+                int tmp = perm[i];
+                perm[i] = perm[j];
+                perm[j] = tmp;
+            }
+            *out_perm = perm;
+        }
+    }
+
+    return graph;
+}
+
+void vamana_index_point_locked(Graph *graph, int s_index, int medoid_index,
+                               int L, float a, int R, VertexLocks *locks) {
+    if (!graph || s_index < 0 || s_index >= graph->num_points || R <= 0) return;
+
+    int *V = NULL;
+    int *lamda = NULL;
+    int V_size = 0;
+    int lamda_size = 0;
+
+    greedy_search_impl(graph, graph->points[s_index].coordinates, medoid_index,
+                       &V, &V_size, &lamda, &lamda_size, L, NULL, locks);
+    free(lamda);
+    if (!V) return;
+
+    /* Snapshot s_index's current edges under its single lock, then prune unlocked. */
+    int stack_old[256];
+    int *old_edges = stack_old;
+    int old_count = 0;
+    lock_vertex(locks, s_index);
+    old_count = graph->points[s_index].edge_count;
+    if (old_count > 256) {
+        old_edges = (int *)malloc((size_t)old_count * sizeof(int));
+        if (!old_edges) old_count = 0;
+    }
+    if (old_count > 0) {
+        memcpy(old_edges, graph->points[s_index].edges, (size_t)old_count * sizeof(int));
+    }
+    unlock_vertex(locks, s_index);
+
+    int total_cand = V_size + old_count;
+    int stack_cand[1024];
+    int *combined = total_cand <= 1024 ? stack_cand :
+        (int *)malloc((size_t)total_cand * sizeof(int));
+    int stack_out[256];
+    int *out_edges = R <= 256 ? stack_out :
+        (int *)malloc((size_t)R * sizeof(int));
+
+    int out_count = 0;
+    if (combined && out_edges) {
+        if (V_size > 0) memcpy(combined, V, (size_t)V_size * sizeof(int));
+        if (old_count > 0) memcpy(combined + V_size, old_edges, (size_t)old_count * sizeof(int));
+        out_count = compute_pruned_neighbors(
+            graph, s_index, combined, total_cand, a, R, out_edges);
+
+        lock_vertex(locks, s_index);
+        if (out_count > 0) {
+            memcpy(graph->points[s_index].edges, out_edges, (size_t)out_count * sizeof(int));
+        }
+        graph->points[s_index].edge_count = out_count;
+        unlock_vertex(locks, s_index);
+    }
+
+    if (old_edges != stack_old) free(old_edges);
+    if (combined != stack_cand) free(combined);
+    free(V);
+
+    if (!out_edges) return;
+
+    int stack_back_cand[256];
+    int stack_back_out[256];
+    int *back_cand = (R + 1) <= 256 ? stack_back_cand :
+        (int *)malloc((size_t)(R + 1) * sizeof(int));
+    int *back_out = R <= 256 ? stack_back_out :
+        (int *)malloc((size_t)R * sizeof(int));
+
+    if (back_cand && back_out) {
+        for (int j = 0; j < out_count; j++) {
+            int p_prime_idx = out_edges[j];
+            if (p_prime_idx < 0 || p_prime_idx >= graph->num_points || p_prime_idx == s_index) {
+                continue;
+            }
+            Point *p_prime = &graph->points[p_prime_idx];
+            int need_prune = 0;
+            int back_count = 0;
+
+            lock_vertex(locks, p_prime_idx);
+            int already = edgeExists(p_prime, s_index);
+            if (!already) {
+                if (p_prime->edge_count < R) {
+                    p_prime->edges[p_prime->edge_count++] = s_index;
+                } else {
+                    int ec = p_prime->edge_count;
+                    if (ec > R) ec = R;
+                    memcpy(back_cand, p_prime->edges, (size_t)ec * sizeof(int));
+                    back_cand[ec] = s_index;
+                    back_count = ec + 1;
+                    need_prune = 1;
+                }
+            }
+            unlock_vertex(locks, p_prime_idx);
+
+            if (need_prune) {
+                int back_out_count = compute_pruned_neighbors(
+                    graph, p_prime_idx, back_cand, back_count, a, R, back_out);
+                lock_vertex(locks, p_prime_idx);
+                if (back_out_count > 0) {
+                    memcpy(p_prime->edges, back_out, (size_t)back_out_count * sizeof(int));
+                }
+                p_prime->edge_count = back_out_count;
+                unlock_vertex(locks, p_prime_idx);
+            }
+        }
+    }
+
+    if (back_cand != stack_back_cand) free(back_cand);
+    if (back_out != stack_back_out) free(back_out);
+    if (out_edges != stack_out) free(out_edges);
+}
+
+Graph vamana_indexing_fast(DatasetInfo dataset, int L, float a, int R, uint64_t seed) {
+    int medoid_index = -1;
+    int *perm = NULL;
+    Graph graph = vamana_prepare_graph_seeded(dataset, R, seed, &medoid_index, &perm);
+    if (perm) {
+        for (int i = 0; i < graph.num_points; i++) {
+            vamana_index_point_locked(&graph, perm[i], medoid_index, L, a, R, NULL);
+        }
+        free(perm);
+    }
+    return graph;
 }
 
 /**
@@ -1614,7 +1964,7 @@ Graph vamana_indexing_observed(DatasetInfo dataset, int L, float a, int R,
 
             // =============== GREEDY SEARCH ================ //
             greedy_search_impl(&graph, graph.points[s_index].coordinates, medoid_index,
-                               &V, &V_size, &lamda, &lamda_size, L, &trace);
+                               &V, &V_size, &lamda, &lamda_size, L, &trace, NULL);
             if (trace_should_cancel(&trace)) break;
             // =============== ROBUST PRUNE ================ //
 
@@ -1673,19 +2023,11 @@ Graph vamana_indexing_observed(DatasetInfo dataset, int L, float a, int R,
             emit_vamana_event(&trace, &graph, VAMANA_EVENT_POINT_DONE, s_index, -1,
                               graph.points[s_index].edge_count, i);
             free(new_V);
-            int* temp = (int*)realloc(V, sizeof(int));
-            if(temp == NULL) {
-                printf("Memory reallocation failed!\n");
-                exit(1);
-            }
-            V = temp;
+            free(V);
+            V = NULL;
             V_size = 0;
-            temp = (int*)realloc(lamda, sizeof(int));
-            if(temp == NULL) {
-                printf("Memory reallocation failed!\n");
-                exit(1);
-            }
-            lamda=temp;
+            free(lamda);
+            lamda = NULL;
             lamda_size = 0;
         }
 

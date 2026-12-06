@@ -1,7 +1,9 @@
+#define _POSIX_C_SOURCE 200809L
 #include "graph.h"
 #include <pthread.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <string.h>
 #include <float.h>
 #include "dataset.h"
@@ -13,12 +15,180 @@ static int observer_should_cancel(GraphObserver *observer) {
            observer->should_cancel(observer->context);
 }
 
+typedef struct {
+    int filter_idx;
+    int count;
+} FilterOrderItem;
+
+static int compare_filter_order_desc(const void *left, const void *right) {
+    const FilterOrderItem *a = (const FilterOrderItem *)left;
+    const FilterOrderItem *b = (const FilterOrderItem *)right;
+    if (a->count > b->count) return -1;
+    if (a->count < b->count) return 1;
+    return (a->filter_idx > b->filter_idx) - (a->filter_idx < b->filter_idx);
+}
+
+static DatasetInfo build_filter_dataset(const DatasetInfo *dataset, int filter_idx) {
+    DatasetInfo filter_dataset;
+    filter_dataset.num_vectors = dataset->filterInfo.filtersPoints[filter_idx].count;
+    filter_dataset.num_dimensions = dataset->num_dimensions > 0 ? dataset->num_dimensions : 100;
+    filter_dataset.filterInfo.filtersPoints = NULL;
+    filter_dataset.filterInfo.num_filters = 0;
+    filter_dataset.datapoints = filter_dataset.num_vectors > 0
+        ? (DataPoint *)calloc((size_t)filter_dataset.num_vectors, sizeof(DataPoint))
+        : NULL;
+    if (filter_dataset.num_vectors > 0 && !filter_dataset.datapoints) {
+        fprintf(stderr, "Memory allocation failed for filter_dataset.datapoints!\n");
+        exit(1);
+    }
+    for (int j = 0; j < filter_dataset.num_vectors; j++) {
+        int point_idx = dataset->filterInfo.filtersPoints[filter_idx].point_indexes[j];
+        if (point_idx < 0 || point_idx >= dataset->num_vectors) {
+            fprintf(stderr, "Invalid point index %d in filter %d\n", point_idx, filter_idx);
+            continue;
+        }
+        filter_dataset.datapoints[j].category = dataset->datapoints[point_idx].category;
+        filter_dataset.datapoints[j].point_index = dataset->datapoints[point_idx].point_index;
+        filter_dataset.datapoints[j].timestamp = dataset->datapoints[point_idx].timestamp;
+        filter_dataset.datapoints[j].vectors = &dataset->datapoints[point_idx].vectors[0];
+    }
+    return filter_dataset;
+}
+
+typedef struct {
+    int tid;
+    double work_time;
+    double total_wall_time;
+    int points_indexed;
+    int categories_touched;
+    struct HybridSharedState *shared;
+} HybridWorkerArgs;
+
+typedef struct HybridSharedState {
+    const DatasetInfo *dataset;
+    const FilterOrderItem *sorted;
+    int num_filters;
+    int large_count;
+    int num_threads;
+    int L_small;
+    int R_small;
+    float a;
+    uint64_t base_seed;
+    Graph *filter_graph;
+    pthread_barrier_t barrier;
+
+    /* Phase 1 state: written by tid 0 before barrier 1, freed by tid 0 after barrier 2. */
+    DatasetInfo cur_filter_ds;
+    Graph cur_graph;
+    int cur_medoid;
+    int *cur_perm;
+    VertexLocks *cur_locks;
+    int cur_total_points;
+    int next_point;
+
+    /* Phase 2 dynamic work-stealing index across small categories. */
+    int next_small;
+} HybridSharedState;
+
+static void *hybrid_stitched_worker(void *arg) {
+    HybridWorkerArgs *w = (HybridWorkerArgs *)arg;
+    HybridSharedState *shared = w->shared;
+    int tid = w->tid;
+    double worker_start = get_current_time();
+
+    /* Phase 1: cooperative intra-category indexing for large categories. */
+    for (int k = 0; k < shared->large_count; k++) {
+        int fidx = shared->sorted[k].filter_idx;
+        if (tid == 0) {
+            double prep_start = get_current_time();
+            shared->cur_filter_ds = build_filter_dataset(shared->dataset, fidx);
+            uint64_t cat_seed = shared->base_seed ^
+                ((uint64_t)(fidx + 1) * UINT64_C(0x9e3779b97f4a7c15));
+            shared->cur_medoid = 0;
+            shared->cur_perm = NULL;
+            shared->cur_graph = vamana_prepare_graph_seeded(
+                shared->cur_filter_ds, shared->R_small, cat_seed,
+                &shared->cur_medoid, &shared->cur_perm);
+            shared->cur_total_points = shared->cur_perm ? shared->cur_graph.num_points : 0;
+            shared->cur_locks = shared->cur_total_points > 0
+                ? vertex_locks_create(shared->cur_total_points) : NULL;
+            __atomic_store_n(&shared->next_point, 0, __ATOMIC_RELAXED);
+            w->work_time += get_elapsed_time(prep_start);
+        }
+        pthread_barrier_wait(&shared->barrier);
+
+        int total_pts = shared->cur_total_points;
+        if (total_pts > 0) {
+            double t0 = get_current_time();
+            int T = shared->num_threads;
+            for (;;) {
+                int cur = __atomic_load_n(&shared->next_point, __ATOMIC_RELAXED);
+                int batch;
+                do {
+                    if (cur >= total_pts) goto phase1_category_done;
+                    int rem = total_pts - cur;
+                    batch = rem / (4 * T);
+                    if (batch < 1) batch = 1;
+                    if (batch > 16) batch = 16;
+                } while (!__atomic_compare_exchange_n(
+                    &shared->next_point, &cur, cur + batch, 1,
+                    __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+                int end = cur + batch;
+                if (end > total_pts) end = total_pts;
+                for (int idx = cur; idx < end; idx++) {
+                    vamana_index_point_locked(&shared->cur_graph,
+                                              shared->cur_perm[idx],
+                                              shared->cur_medoid,
+                                              shared->L_small, shared->a,
+                                              shared->R_small,
+                                              shared->cur_locks);
+                    w->points_indexed++;
+                }
+            }
+phase1_category_done:
+            w->work_time += get_elapsed_time(t0);
+            w->categories_touched++;
+        }
+
+        pthread_barrier_wait(&shared->barrier);
+        if (tid == 0) {
+            vertex_locks_destroy(shared->cur_locks);
+            shared->cur_locks = NULL;
+            free(shared->cur_perm);
+            shared->cur_perm = NULL;
+            free(shared->cur_filter_ds.datapoints);
+            shared->cur_filter_ds.datapoints = NULL;
+            shared->filter_graph[fidx] = shared->cur_graph;
+        }
+    }
+
+    /* Phase 2: dynamic LPT work-stealing across small categories. */
+    for (;;) {
+        int k = __atomic_fetch_add(&shared->next_small, 1, __ATOMIC_RELAXED);
+        if (k >= shared->num_filters) break;
+        int fidx = shared->sorted[k].filter_idx;
+        double t0 = get_current_time();
+        DatasetInfo fds = build_filter_dataset(shared->dataset, fidx);
+        uint64_t cat_seed = shared->base_seed ^
+            ((uint64_t)(fidx + 1) * UINT64_C(0x9e3779b97f4a7c15));
+        shared->filter_graph[fidx] = vamana_indexing_fast(
+            fds, shared->L_small, shared->a, shared->R_small, cat_seed);
+        free(fds.datapoints);
+        w->work_time += get_elapsed_time(t0);
+        w->points_indexed += shared->sorted[k].count;
+        w->categories_touched++;
+    }
+
+    w->total_wall_time = get_elapsed_time(worker_start);
+    return NULL;
+}
+
 // Function to compare two integers for sorting
 int compare_desc(const void* a, const void* b) {
     return (*(int*)b - *(int*)a);
 }
 
-// Function to execute by each thread
+// Function to execute by each thread (used by observed visualizer path)
 void* thread_function_vamana_indexing(void* args) {
 
     ThreadArgs* thread_args = (ThreadArgs*) args;
@@ -36,68 +206,24 @@ void* thread_function_vamana_indexing(void* args) {
     double avg_time = 0.0;
 
     printf("Thread %d | numofFilters %d:\n", thread_args->id, numOfFilters);
-    // for (int i = 0; i < numOfFilters; i++) {
-    //     printf("%d ", filterList[i]);
-    // }
-    // printf("\n");
 
     // Process the assigned filters
     for (int i = 0; i < numOfFilters; i++) {
         if (observer_should_cancel(thread_args->observer)) break;
-        // Perform the tasks for the specific filter
         int filterIndex = filterList[i];
 
-        // Validate filterIndex
         if (filterIndex < 0 || filterIndex >= dataset->filterInfo.num_filters) {
             printf("Thread %d: Invalid filterIndex %d\n", thread_args->id, filterIndex);
-            continue; // Skip this iteration if the index is invalid
+            continue;
         }
 
         double start_filter_time = get_current_time();
-        // printf("thread %d | i = %d | filterIndex = %d | Points = %d\n", thread_args->id, i, filterIndex, dataset->filterInfo.filtersPoints[filterIndex].count);
-        // for(int j = 0; j < dataset->filterInfo.filtersPoints[filterIndex].count; j++){
-        //     printf("%d  ", dataset->filterInfo.filtersPoints[filterIndex].point_indexes[j]);
-        // }
-        // printf("\n");
-        // printf("Thread %d traversing...\n", thread_args->id);
-        // fflush(stdout);
-        // printf("Thread %d Indexing filter graph %d with %d points\n",thread_args->id, filterIndex, dataset->filterInfo.filtersPoints[filterIndex].count);
-        DatasetInfo filter_dataset;
-        filter_dataset.num_vectors = dataset->filterInfo.filtersPoints[filterIndex].count;
-        filter_dataset.num_dimensions = dataset->num_dimensions > 0 ? dataset->num_dimensions : 100;
-        filter_dataset.datapoints = (DataPoint *)calloc(filter_dataset.num_vectors, sizeof(DataPoint));
-        if(filter_dataset.datapoints == NULL){
-            printf("Memory allocation failed filter_dataset.datapoint!\n");
-            exit(1);
-        }
+        DatasetInfo filter_dataset = build_filter_dataset(dataset, filterIndex);
 
-        // printf(" Thread %d | number of point in filter %d\n", thread_args->id, filter_dataset.num_vectors);
-        // if(filter_dataset.num_vectors ==15 && thread_args->id == 1){
-        //     cprint_dataset(dataset, filterIndex);
-        // }
-
-        for(int j = 0; j < filter_dataset.num_vectors; j++){
-            int filter_point_index = dataset->filterInfo.filtersPoints[filterIndex].point_indexes[j];
-
-            // Validate filter_point_index
-            if (filter_point_index < 0 || filter_point_index >= dataset->num_vectors) {
-                printf("Thread %d: Invalid point index %d\n", thread_args->id, filter_point_index);
-                continue; // Skip this iteration if the index is invalid
-            }
-            filter_dataset.datapoints[j].category = dataset->datapoints[filter_point_index].category;
-            filter_dataset.datapoints[j].point_index = dataset->datapoints[filter_point_index].point_index;
-            filter_dataset.datapoints[j].timestamp = dataset->datapoints[filter_point_index].timestamp;
-            filter_dataset.datapoints[j].vectors = &dataset->datapoints[filter_point_index].vectors[0];
-
-            // for(int k = 0; k < 100; k++){
-            //     filter_dataset.datapoints[j].vectors[k] = dataset->datapoints[filter_point_index].vectors[k];
-            // }
-        }
-        // For each filter, run the vamana algorithm
         Graph temp_graph = vamana_indexing_observed(filter_dataset, L_small, a, R_small,
                                                    thread_args->observer);
         thread_args->filter_graph[i] = temp_graph;
-        free(filter_dataset.datapoints); // Free the allocated memory after use
+        free(filter_dataset.datapoints);
 
         double end_filter_time = get_current_time();
         double filter_time = end_filter_time - start_filter_time;
@@ -112,155 +238,215 @@ void* thread_function_vamana_indexing(void* args) {
     double elapsedTime = get_elapsed_time(start_time);
     avg_time = numOfFilters > 0 ? total_time / numOfFilters : 0.0;
     thread_args->totalTimeTaken = elapsedTime;
-    thread_args->min_time = min_time;
+    thread_args->min_time = numOfFilters > 0 ? min_time : 0.0;
     thread_args->max_time = max_time;
     thread_args->avg_time = avg_time;
-    // printf("Thread %d finished\n", thread_args->id);
     return NULL;
 }
 
-
-// Modify the threadStitchedVamanaIndexing function to divide filters among threads
-Graph* threadStitchedVamanaIndexing_observed(DatasetInfo* dataset, int L_small, float a,
+static Graph* run_observed_stitched_indexing(DatasetInfo* dataset, int L_small, float a,
                                              int R_small, int numOfThreads, FILE* resultFile,
                                              GraphObserver *observer) {
-    
-    if(dataset == NULL){
-        printf("Dataset is NULL\n");
-        return NULL;
-    }
-    if(dataset->filterInfo.filtersPoints == NULL || dataset->filterInfo.num_filters == 0){
-        printf("No filters present\n");
-        return NULL;
-    }
+    int num_filters = dataset->filterInfo.num_filters;
+    pthread_t* threads = (pthread_t*) malloc((size_t)numOfThreads * sizeof(pthread_t));
+    ThreadArgs* thread_args = (ThreadArgs*) malloc((size_t)numOfThreads * sizeof(ThreadArgs));
+    int* threadLoad = (int*) calloc((size_t)numOfThreads, sizeof(int));
+    int* threadFilterCount = (int*) calloc((size_t)numOfThreads, sizeof(int));
+    int* threadFilterList = (int*) malloc((size_t)numOfThreads * (size_t)num_filters * sizeof(int));
 
-    DatasetInfo *filter_dataset = (DatasetInfo *)malloc(dataset->filterInfo.num_filters * sizeof(DatasetInfo));
-    if(filter_dataset == NULL){
-        printf("Memory allocation failed filter_set!\n");
+    if (!threads || !thread_args || !threadLoad || !threadFilterCount || !threadFilterList) {
+        fprintf(stderr, "Memory allocation failed in observed stitched indexing.\n");
         exit(1);
     }
+    for (int i = 0; i < numOfThreads * num_filters; i++) threadFilterList[i] = -1;
 
-    // Create a thread pool with a fixed number of threads
-    pthread_t* threads = (pthread_t*) malloc(numOfThreads * sizeof(pthread_t));
-    ThreadArgs* thread_args = (ThreadArgs*) malloc(numOfThreads * sizeof(ThreadArgs));
-
-    // Number of Points each thread will have to index
-    int threadLoad[numOfThreads];
-    memset(threadLoad, 0, sizeof(threadLoad));
-
-    // List of Filters 
-    int threadFilterList[numOfThreads][dataset->filterInfo.num_filters];
-    memset(threadFilterList, -1, sizeof(threadFilterList));
-
-    // Number of Filters
-    int threadFilterCount[numOfThreads];
-    memset(threadFilterCount, 0, sizeof(threadFilterCount));
-
-    // List of order
-    int threadOrder[dataset->filterInfo.num_filters];
-    memset(threadOrder, -1, sizeof(threadOrder));
-
-    if(numOfThreads == 1){
-        threadFilterCount[0] = dataset->filterInfo.num_filters;
-        for(int i = 0; i < dataset->filterInfo.num_filters; i++){
-            threadFilterList[0][i] = i;
+    if (numOfThreads == 1) {
+        threadFilterCount[0] = num_filters;
+        for (int i = 0; i < num_filters; i++) {
+            threadFilterList[i] = i;
         }
-    }else{
-        // Distibute the filters equaly
-        for(int i = 0; i < dataset->filterInfo.num_filters; i++){
-            // The thread we are loading
+    } else {
+        for (int i = 0; i < num_filters; i++) {
             int min_thread = 0;
-            for(int j = 0; j < numOfThreads; j++){
-                // Find the thread with the least load
-                if(threadLoad[j] < threadLoad[min_thread]){
+            for (int j = 0; j < numOfThreads; j++) {
+                if (threadLoad[j] < threadLoad[min_thread]) {
                     min_thread = j;
                 }
             }
-
-            // Add the thread to the order
-            threadOrder[i] = min_thread;
-            
-            // Add the filter
-            // printf("Adding filter %d to thread %d\n", i, min_thread);
-            threadFilterList[min_thread][threadFilterCount[min_thread]] = i;
+            threadFilterList[min_thread * num_filters + threadFilterCount[min_thread]] = i;
             ++threadFilterCount[min_thread];
-
-            // Up the load
-            if(dataset->filterInfo.filtersPoints[i].count > (int)(dataset->filterInfo.filtersPoints[i].count * 0.005)){
-                int loadCount = (int)ceil(2.5 * dataset->filterInfo.filtersPoints[i].count);
-                threadLoad[min_thread] += loadCount;    
-            }else{
-                threadLoad[min_thread] += dataset->filterInfo.filtersPoints[i].count;
+            int count = dataset->filterInfo.filtersPoints[i].count;
+            if (count > (int)(count * 0.005)) {
+                threadLoad[min_thread] += (int)ceil(2.5 * count);
+            } else {
+                threadLoad[min_thread] += count;
             }
         }
     }
 
-    
-    int totalFilters = 0;
-    // Assign filters to each thread
     for (int i = 0; i < numOfThreads; i++) {
-        // printf("Thread %d had %d load\n", i, threadLoad[i]);
         thread_args[i].id = i;
         thread_args[i].dataset = dataset;
-        // Add the list of Filters to the arguments of the thread "i"
-        thread_args[i].filterList = (int*)malloc(threadFilterCount[i] * sizeof(int));
-
-        int j = 0;
-        while(j < dataset->filterInfo.num_filters && threadFilterList[i][j] != -1){
-            // printf("Loading thread_args[%d].filterList[%d] <- %d\n", i, j, threadFilterList[i][j]);
-            thread_args[i].filterList[j] = threadFilterList[i][j];
-            ++j;
+        thread_args[i].filterList = threadFilterCount[i] > 0
+            ? (int*)malloc((size_t)threadFilterCount[i] * sizeof(int)) : NULL;
+        for (int j = 0; j < threadFilterCount[i]; j++) {
+            thread_args[i].filterList[j] = threadFilterList[i * num_filters + j];
         }
-
         thread_args[i].numOfFilters = threadFilterCount[i];
-        totalFilters += thread_args[i].numOfFilters;
         thread_args[i].L_small = L_small;
         thread_args[i].a = a;
         thread_args[i].R_small = R_small;
         thread_args[i].observer = observer;
-        thread_args[i].filter_graph = (Graph*) calloc(
-            (size_t)thread_args[i].numOfFilters, sizeof(Graph));
+        thread_args[i].filter_graph = threadFilterCount[i] > 0
+            ? (Graph*)calloc((size_t)threadFilterCount[i], sizeof(Graph)) : NULL;
         thread_args[i].totalTimeTaken = 0.0;
         thread_args[i].avg_time = 0.0;
         thread_args[i].min_time = 0.0;
         thread_args[i].max_time = 0.0;
-
         pthread_create(&threads[i], NULL, thread_function_vamana_indexing, &thread_args[i]);
     }
-    
 
-    //  threadFilterCount  threadFilterList  threadOrder
-    // filter_graph[num_filters of the dataset]
-    Graph* filter_graph = (Graph*) calloc((size_t)dataset->filterInfo.num_filters,
-                                          sizeof(Graph));
-
-
-    // Make sure to close the file after usage
-
+    Graph* filter_graph = (Graph*) calloc((size_t)num_filters, sizeof(Graph));
     for (int i = 0; i < numOfThreads; i++) {
-        // thread_filter_graph[threadFilterCount[i]]
         pthread_join(threads[i], NULL);
-        Graph* thread_filter_graphs = thread_args[i].filter_graph;
-        int thread_numOfGraphs = threadFilterCount[i];
-        // printf("Number of graphs assigned to thread %d : %d\n", i, thread_numOfGraphs);
-
-        // Print the times of each thread
-        fprintf(resultFile, "Thread %d / %d -> #Filters = %d | min_time=%.2f | max_time=%.2f | avg_time=%.2f | total_time_taken=%.2f |\n", i+1, numOfThreads, thread_numOfGraphs, thread_args[i].min_time, thread_args[i].max_time, thread_args[i].avg_time, thread_args[i].totalTimeTaken);
-
-        // For every filter in the list of filters of the thread
-        for(int j = 0; j < thread_numOfGraphs; j++){
-            // printf("Inserting Graph %d of category %d | Thread %d | to Position %d \n", j, thread_filter_graphs[j].points[0].category, i, threadFilterList[i][j]);
-            filter_graph[threadFilterList[i][j]] = thread_filter_graphs[j];
-            // fprint_graph(&filter_graph[threadFilterList[i][j]], stdout);
+        if (resultFile) {
+            fprintf(resultFile,
+                    "Thread %d / %d -> #Filters = %d | min_time=%.2f | max_time=%.2f | avg_time=%.2f | total_time_taken=%.2f |\n",
+                    i + 1, numOfThreads, threadFilterCount[i],
+                    thread_args[i].min_time, thread_args[i].max_time,
+                    thread_args[i].avg_time, thread_args[i].totalTimeTaken);
         }
-        free(thread_filter_graphs);
+        for (int j = 0; j < threadFilterCount[i]; j++) {
+            int fidx = threadFilterList[i * num_filters + j];
+            filter_graph[fidx] = thread_args[i].filter_graph[j];
+        }
+        free(thread_args[i].filter_graph);
         free(thread_args[i].filterList);
-
     }
-    // printf("Joined!\n");
+
+    free(threadFilterList);
+    free(threadFilterCount);
+    free(threadLoad);
     free(threads);
     free(thread_args);
+    return filter_graph;
+}
 
+Graph* threadStitchedVamanaIndexing_observed(DatasetInfo* dataset, int L_small, float a,
+                                             int R_small, int numOfThreads, FILE* resultFile,
+                                             GraphObserver *observer) {
+    if (dataset == NULL) {
+        printf("Dataset is NULL\n");
+        return NULL;
+    }
+    if (dataset->filterInfo.filtersPoints == NULL || dataset->filterInfo.num_filters == 0) {
+        printf("No filters present\n");
+        return NULL;
+    }
+    if (numOfThreads < 1) numOfThreads = 1;
+
+    if (observer != NULL) {
+        return run_observed_stitched_indexing(dataset, L_small, a, R_small,
+                                              numOfThreads, resultFile, observer);
+    }
+
+    int num_filters = dataset->filterInfo.num_filters;
+    Graph* filter_graph = (Graph*) calloc((size_t)num_filters, sizeof(Graph));
+    FilterOrderItem* sorted = (FilterOrderItem*) malloc((size_t)num_filters * sizeof(FilterOrderItem));
+    if (!filter_graph || !sorted) {
+        fprintf(stderr, "Memory allocation failed in stitched indexing.\n");
+        exit(1);
+    }
+    for (int i = 0; i < num_filters; i++) {
+        sorted[i].filter_idx = i;
+        sorted[i].count = dataset->filterInfo.filtersPoints[i].count;
+    }
+    qsort(sorted, (size_t)num_filters, sizeof(FilterOrderItem), compare_filter_order_desc);
+
+    uint64_t base_seed = (((uint64_t)(unsigned int)rand()) << 32) ^
+                         (uint64_t)(unsigned int)rand() ^
+                         UINT64_C(0x517cc1b727220a95);
+
+    if (numOfThreads == 1) {
+        double start_time = get_current_time();
+        double min_time = DBL_MAX;
+        double max_time = 0.0;
+        double sum_time = 0.0;
+        for (int k = 0; k < num_filters; k++) {
+            int fidx = sorted[k].filter_idx;
+            double t0 = get_current_time();
+            DatasetInfo fds = build_filter_dataset(dataset, fidx);
+            uint64_t cat_seed = base_seed ^
+                ((uint64_t)(fidx + 1) * UINT64_C(0x9e3779b97f4a7c15));
+            filter_graph[fidx] = vamana_indexing_fast(fds, L_small, a, R_small, cat_seed);
+            free(fds.datapoints);
+            double dt = get_elapsed_time(t0);
+            sum_time += dt;
+            if (dt < min_time) min_time = dt;
+            if (dt > max_time) max_time = dt;
+        }
+        double elapsed = get_elapsed_time(start_time);
+        if (resultFile) {
+            fprintf(resultFile,
+                    "Thread 1 / 1 -> #Filters = %d | min_time=%.2f | max_time=%.2f | avg_time=%.2f | total_time_taken=%.2f |\n",
+                    num_filters, num_filters > 0 ? min_time : 0.0, max_time,
+                    num_filters > 0 ? sum_time / num_filters : 0.0, elapsed);
+        }
+        free(sorted);
+        return filter_graph;
+    }
+
+    int large_threshold = 4 * R_small > 128 ? 4 * R_small : 128;
+    int large_count = 0;
+    while (large_count < num_filters &&
+           R_small > 0 &&
+           sorted[large_count].count >= large_threshold &&
+           sorted[large_count].count >= R_small) {
+        large_count++;
+    }
+
+    HybridSharedState shared;
+    memset(&shared, 0, sizeof(shared));
+    shared.dataset = dataset;
+    shared.sorted = sorted;
+    shared.num_filters = num_filters;
+    shared.large_count = large_count;
+    shared.num_threads = numOfThreads;
+    shared.L_small = L_small;
+    shared.a = a;
+    shared.R_small = R_small;
+    shared.base_seed = base_seed;
+    shared.filter_graph = filter_graph;
+    shared.next_small = large_count;
+    pthread_barrier_init(&shared.barrier, NULL, (unsigned int)numOfThreads);
+
+    pthread_t* threads = (pthread_t*) malloc((size_t)numOfThreads * sizeof(pthread_t));
+    HybridWorkerArgs* workers = (HybridWorkerArgs*) calloc((size_t)numOfThreads, sizeof(HybridWorkerArgs));
+    if (!threads || !workers) {
+        fprintf(stderr, "Memory allocation failed allocating worker threads.\n");
+        exit(1);
+    }
+
+    for (int i = 0; i < numOfThreads; i++) {
+        workers[i].tid = i;
+        workers[i].shared = &shared;
+        pthread_create(&threads[i], NULL, hybrid_stitched_worker, &workers[i]);
+    }
+    for (int i = 0; i < numOfThreads; i++) {
+        pthread_join(threads[i], NULL);
+        if (resultFile) {
+            fprintf(resultFile,
+                    "Thread %d / %d -> #Categories = %d | #Points = %d | active_time=%.2f | total_time_taken=%.2f |\n",
+                    i + 1, numOfThreads, workers[i].categories_touched,
+                    workers[i].points_indexed, workers[i].work_time,
+                    workers[i].total_wall_time);
+        }
+    }
+
+    pthread_barrier_destroy(&shared.barrier);
+    free(workers);
+    free(threads);
+    free(sorted);
     return filter_graph;
 }
 
