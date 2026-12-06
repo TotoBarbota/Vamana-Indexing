@@ -6,8 +6,9 @@
 
 START_TEST(test_initialise_graph)
 {
-    DatasetInfo dataset;
+    DatasetInfo dataset = {0};
     dataset.num_vectors = 5;
+    dataset.num_dimensions = 100;
     dataset.datapoints = (DataPoint *)malloc(dataset.num_vectors * sizeof(DataPoint));
     for (int i = 0; i < dataset.num_vectors; i++) {
         dataset.datapoints[i].category = i;
@@ -100,18 +101,22 @@ START_TEST(test_filtered_Robust_prune)
 {
     Graph* graph = create_graph();
 
-    int *array = (int *)malloc(5 * sizeof(int));
-    for (int i = 0; i < 5; i++) {
+    int *array = (int *)malloc(6 * sizeof(int));
+    for (int i = 0; i < 6; i++) {
         array[i] = i;
     }
-    int array_size = 5;
+    int array_size = 6;
 
     filtered_Robust_prune(graph, 1, array, array_size, 1.3, 5);
 
     ck_assert_int_eq(graph->points[0].edge_count, 5);
-    ck_assert_int_eq(graph->points[1].edge_count, 3);
+    ck_assert_int_eq(graph->points[1].edge_count, 2);
+    ck_assert_int_eq(edgeExists(&graph->points[1], 0), 1);
+    ck_assert_int_eq(edgeExists(&graph->points[1], 2), 1);
     ck_assert_int_eq(graph->points[2].edge_count, 5);
 
+    free_graph(*graph);
+    free(graph);
     free(array);
 }
 END_TEST
@@ -119,8 +124,9 @@ END_TEST
 START_TEST(test_sort_array)
 {
 
-    DatasetInfo dataset;
+    DatasetInfo dataset = {0};
     dataset.num_vectors = 10;
+    dataset.num_dimensions = 100;
     dataset.datapoints = (DataPoint *)malloc(10 * sizeof(DataPoint));
 
     for (int i = 0; i < 10; i++) {
@@ -159,8 +165,9 @@ END_TEST
 
 START_TEST(test_sort_array_based_on_dataset)
 {
-    DatasetInfo dataset;
+    DatasetInfo dataset = {0};
     dataset.num_vectors = 10;
+    dataset.num_dimensions = 100;
     dataset.datapoints = (DataPoint *)malloc(10 * sizeof(DataPoint));
 
     for (int i = 0; i < 10; i++) {
@@ -228,7 +235,7 @@ END_TEST
 
 START_TEST(test_sort_array_empty_array)
 {
-    Graph graph;
+    Graph graph = {0};
     graph.num_points = 0;
     graph.points = NULL;
 
@@ -248,7 +255,7 @@ END_TEST
 
 START_TEST(test_sort_array_based_on_dataset_empty_dataset)
 {
-    DatasetInfo dataset;
+    DatasetInfo dataset = {0};
     dataset.num_vectors = 0;
     dataset.datapoints = NULL;
 

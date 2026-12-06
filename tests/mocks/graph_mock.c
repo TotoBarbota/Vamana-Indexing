@@ -4,6 +4,7 @@
 Graph* create_graph() {
     Graph* graph = (Graph*)malloc(sizeof(Graph));
     graph->num_points = 8;
+    graph->num_dimensions = 100;
     graph->points = (Point *)malloc(sizeof(Point) * 8);
     int R = 5;
 

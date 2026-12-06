@@ -22,7 +22,7 @@ TEST_TARGET = run_tests
 EXEC = exclude
 
 # # List of files to exclude
-EXCLUDE_FILES := $(SRC_DIR)/groundtruth.c $(SRC_DIR)/stitchedVamana.c $(SRC_DIR)/recallStitchedVamana.c $(SRC_DIR)/recallFilteredVamana.c $(SRC_DIR)/vamanaVisualizer.c
+EXCLUDE_FILES := $(SRC_DIR)/groundtruth.c $(SRC_DIR)/stitchedVamana.c $(SRC_DIR)/recallStitchedVamana.c $(SRC_DIR)/recallFilteredVamana.c $(SRC_DIR)/vamanaVisualizer.c $(SRC_DIR)/CreateFilteredVamana.c
 
 # # Filter out the excluded files
 SRC_FILES := $(filter-out $(EXCLUDE_FILES), $(SRC_FILES))
@@ -72,14 +72,14 @@ $(OBJ_DIR)/%.o: $(SRC_DIR)/%.c
 	@mkdir -p $(OBJ_DIR) # Create obj directory if it doesn't exist
 	$(CC) $(CFLAGS) -c $< -o $@
 
-recalls: $(SRC_DIR)/dataset.c $(SRC_DIR)/graph.c $(SRC_DIR)/recallStitchedVamana.c
-	$(CC) -o recallStitchedVamana $(SRC_DIR)/dataset.c $(SRC_DIR)/threadFunctions.c $(SRC_DIR)/graph.c $(SRC_DIR)/recallStitchedVamana.c $(SRC_DIR)/recallFunctions.c $(SRC_DIR)/timeFunctions.c $(CFLAGS)
+recalls: $(SRC_DIR)/dataset.c $(SRC_DIR)/threadFunctions.c $(SRC_DIR)/graph.c $(SRC_DIR)/recallStitchedVamana.c $(SRC_DIR)/recallFunctions.c $(SRC_DIR)/timeFunctions.c
+	$(CC) -o recallStitchedVamana $(SRC_DIR)/dataset.c $(SRC_DIR)/threadFunctions.c $(SRC_DIR)/graph.c $(SRC_DIR)/recallStitchedVamana.c $(SRC_DIR)/recallFunctions.c $(SRC_DIR)/timeFunctions.c $(CFLAGS) -lm
 
 recallf: $(SRC_DIR)/dataset.c $(SRC_DIR)/graph.c $(SRC_DIR)/recallFilteredVamana.c
-	$(CC) -o recallFilteredVamana $(SRC_DIR)/dataset.c $(SRC_DIR)/graph.c $(SRC_DIR)/recallFilteredVamana.c $(CFLAGS)
+	$(CC) -o recallFilteredVamana $(SRC_DIR)/dataset.c $(SRC_DIR)/graph.c $(SRC_DIR)/recallFilteredVamana.c $(CFLAGS) -lm
 
-stitched: $(SRC_DIR)/dataset.c $(SRC_DIR)/graph.c $(SRC_DIR)/stitchedVamana.c
-	$(CC) -o stitchedVamana $(SRC_DIR)/dataset.c $(SRC_DIR)/threadFunctions.c $(SRC_DIR)/graph.c $(SRC_DIR)/stitchedVamana.c  $(SRC_DIR)/timeFunctions.c $(CFLAGS)
+stitched: $(SRC_DIR)/dataset.c $(SRC_DIR)/threadFunctions.c $(SRC_DIR)/graph.c $(SRC_DIR)/stitchedVamana.c $(SRC_DIR)/timeFunctions.c
+	$(CC) -o stitchedVamana $(SRC_DIR)/dataset.c $(SRC_DIR)/threadFunctions.c $(SRC_DIR)/graph.c $(SRC_DIR)/stitchedVamana.c $(SRC_DIR)/timeFunctions.c $(CFLAGS) -lm
 
 # Interactive 3D visualizer for the real stitched Vamana indexing pipeline.
 visualize: vamanaVisualizer
@@ -94,7 +94,7 @@ visualize-debug: $(VISUALIZER_SOURCES)
 
 #create the  filtered vamana
 createFiltered: $(SRC_DIR)/dataset.c $(SRC_DIR)/graph.c $(SRC_DIR)/CreateFilteredVamana.c
-	$(CC) -mavx2 -O3 -o createFilteredVamana $(SRC_DIR)/dataset.c $(SRC_DIR)/graph.c $(SRC_DIR)/CreateFilteredVamana.c $(CFLAGS)
+	$(CC) -mavx2 -O3 -o createFilteredVamana $(SRC_DIR)/dataset.c $(SRC_DIR)/graph.c $(SRC_DIR)/CreateFilteredVamana.c $(CFLAGS) -lm
 
 # Rule to compile and link the test executable
 smth: smth.c $(SRC_DIR)/dataset.c
