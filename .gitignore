@@ -1,8 +1,16 @@
-smth.c
 .vscode/c_cpp_properties.json
 testSets/contest-queries-release-1m.bin
 testSets/contest-data-release-1m.bin
 graphs/
 *.bin
+obj/
+stitchedVamana
+recallStitchedVamana
+recallFilteredVamana
+createFilteredVamana
+groundtruth
+run_tests
+exclude
+output.txt
 vamanaVisualizer
 vamanaVisualizer-debug

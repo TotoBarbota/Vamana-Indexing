@@ -1650,6 +1650,7 @@ static void print_usage(const char *program) {
     fprintf(stderr,
         "Usage: %s [-b dataset.bin] [-L search-width] [-R max-degree] [-a alpha] [-t threads]\n"
         "          [--fvecs] [--max-points N] [--graph output.bin] [--trace events.csv]\n"
+        "          [--max-speed] [--screenshot out.png] [--screenshot-events N]\n"
         "          --fvecs reads standard category-free fvecs records (3 to 256 dimensions).\n"
         "Example: %s -b testSets/dummy-data.bin --max-points 500 --seed 42 -L 100 -R 30 -a 1.2 -t 1\n"
         "         %s -b path/to/unlabeled.fvecs --fvecs --max-points 500 -L 100 -R 30 -a 1.2 -t 1\n",
@@ -1660,6 +1661,9 @@ int main(int argc, char **argv) {
     const char *base_file = "testSets/dummy-data.bin";
     const char *graph_path = NULL;
     const char *trace_path = NULL;
+    const char *screenshot_path = NULL;
+    int screenshot_events = 0;
+    int max_speed = 0;
     int input_fvecs = 0;
     int L = 100, R = 30, threads = 1, max_points = 0;
     float alpha = 1.2f;
@@ -1690,6 +1694,12 @@ int main(int argc, char **argv) {
             seed = (unsigned int)parsed_seed;
         } else if (!strcmp(argv[i], "--trace") && i + 1 < argc)
             trace_path = argv[++i];
+        else if (!strcmp(argv[i], "--screenshot") && i + 1 < argc)
+            screenshot_path = argv[++i];
+        else if (!strcmp(argv[i], "--screenshot-events") && i + 1 < argc) {
+            if (!parse_int(argv[++i], &screenshot_events)) { print_usage(argv[0]); return 2; }
+        } else if (!strcmp(argv[i], "--max-speed"))
+            max_speed = 1;
         else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
             print_usage(argv[0]); return 0;
         } else {
@@ -1733,7 +1743,7 @@ int main(int argc, char **argv) {
     viewer.parameter_L = L;
     viewer.parameter_alpha = alpha;
     viewer.parameter_threads = threads;
-    viewer.delay_ms = 70;
+    viewer.delay_ms = max_speed ? 0 : 70;
     viewer.active_category = -1;
     viewer.knn_enabled = 1;
     viewer.focus_enabled = 1;
@@ -1799,6 +1809,8 @@ int main(int argc, char **argv) {
     int graph_width = GetScreenWidth() - PANEL_WIDTH;
     int indexing_started = 0;
     int restart_pending = 0;
+    int screenshot_wait_frames = -1;
+    int screenshot_paused = 0;
 
     while (!WindowShouldClose()) {
         int width = GetScreenWidth();
@@ -2060,6 +2072,40 @@ int main(int argc, char **argv) {
         int restart_clicked = draw_panel(&viewer, width, height);
         EndDrawing();
 
+        if (screenshot_path) {
+            int ready = 0;
+            pthread_mutex_lock(&viewer.model_mutex);
+            if (screenshot_events > 0) {
+                if (viewer.events_seen >= (unsigned long long)screenshot_events ||
+                    viewer.indexing_finished) {
+                    ready = 1;
+                }
+            } else {
+                if (viewer.indexing_finished && viewer.knn_result_ready &&
+                    viewer.knn_result_point == viewer.selected_point) {
+                    ready = 1;
+                }
+            }
+            pthread_mutex_unlock(&viewer.model_mutex);
+
+            if (ready) {
+                if (screenshot_events > 0 && !screenshot_paused) {
+                    set_pause(&viewer, 1);
+                    screenshot_paused = 1;
+                }
+                if (screenshot_wait_frames < 0) screenshot_wait_frames = 3;
+                else if (screenshot_wait_frames > 0) screenshot_wait_frames--;
+                else {
+                    Image shot = LoadImageFromScreen();
+                    if (!ExportImage(shot, screenshot_path)) {
+                        fprintf(stderr, "Failed to export screenshot to %s\n", screenshot_path);
+                    }
+                    UnloadImage(shot);
+                    break;
+                }
+            }
+        }
+
         if (restart_clicked && !restart_pending) {
             restart_pending = 1;
             request_index_restart(&viewer);
@@ -2077,7 +2123,7 @@ int main(int argc, char **argv) {
     set_pause(&viewer, 0);
     if (task.started) pthread_join(task.thread, NULL);
     CloseWindow();
-    if (task.graphs && !restart_pending) {
+    if (task.graphs && !restart_pending && (!screenshot_path || graph_path)) {
         char default_graph_path[256];
         if (!graph_path) {
             snprintf(default_graph_path, sizeof(default_graph_path),
@@ -2087,12 +2133,13 @@ int main(int argc, char **argv) {
         }
         writeGraphs(task.graphs, task.graph_count, (char *)graph_path);
     }
+    int graph_owned_points = task.graphs ? dataset_view.num_vectors : 0;
     discard_task_graphs(&task);
     fclose(results);
     if (viewer.trace_file) fclose(viewer.trace_file);
     destroy_viewer(&viewer);
     free_dataset_view(&dataset_view, is_subset);
 
-    free_loaded_dataset(loaded, task.graphs ? dataset_view.num_vectors : 0);
+    free_loaded_dataset(loaded, graph_owned_points);
     return 0;
 }

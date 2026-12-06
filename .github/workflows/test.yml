@@ -6,10 +6,13 @@ jobs:
   build-and-test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
       - name: Install Dependencies
-        run: sudo apt-get install -y build-essential check
-      - name: Build and Run Tests
         run: |
-          make test
+          sudo apt-get update
+          sudo apt-get install -y build-essential check libsubunit-dev
+      - name: Build Core Executables
+        run: make stitched recalls recallf createFiltered groundtruth
+      - name: Build and Run Unit Tests
+        run: make test
         continue-on-error: false

@@ -1,158 +1,167 @@
-## Καραγιάννη Θωμάς sdi1800064@di.uoa.gr - 1115201800064
-## Μαυραΐδης Κωνσταντίνος sdi0700101@di.uoa.gr - 1115200700101
+# Vamana Indexing — Filtered & Stitched Graph ANN in C
 
-# Description
+[![C Tests](https://github.com/TotoBarbota/Vamana-Indexing/actions/workflows/test.yml/badge.svg)](https://github.com/TotoBarbota/Vamana-Indexing/actions/workflows/test.yml)
+[![Interactive Walkthrough](https://img.shields.io/badge/Interactive_Walkthrough-GitHub_Pages-1b6658)](https://totobarbota.github.io/Vamana-Indexing/)
 
-This is  program for finding the KNN neighbours of a vector file. The program takes a number of multi-dimentional vectors ( 10.000 vectors with 100 dimentions in the dummy files ) and creates an optimized graph. 
-The program then can take some querie points, not listed in the graph, and find their K Nearest Neighbours. It then checks the recall based on the groundtruth file. The Version 1 is using a single thread and the points it can handle, both data points and query points, do not contain filters.
-Version 2 can handle points with filters, and Version 3 builds upon version 2 adding multithreaded functionallity.
+High-performance C implementation of **Vamana**, **Filtered Vamana**, and **Stitched Vamana** approximate nearest-neighbor (ANN) graph indexing with AVX2 SIMD distance computation, cooperative multi-threaded category parallelism, and an interactive **3D Raylib live visualizer**.
 
-You can use two methods for creating the graphs in Version 2/3, Filtered Vamana and Stitched Vamana. 
+> **Interactive Optimization Walkthrough:** Explore how the `greedy_search` hot path eliminates `O(|Λ| · |V|)` linear scans and quadratic selection sort in [`docs/optimization-explainer.html`](docs/optimization-explainer.html) (or live on [GitHub Pages](https://totobarbota.github.io/Vamana-Indexing/)).
 
-You can see our detailed report, including algorithm explainations, times and optimization strateges, in the Project Analysis PDF.
+---
 
-The team used Github Actions to test in each Push/PR
+## Live 3D Raylib Visualizer
 
-Find datasets in [[https://transactional.blog/sigmod-contest/2024]]
+`vamanaVisualizer` projects high-dimensional vectors to 3D via PCA (sampled over up to 4,096 vectors) and renders the real `threadStitchedVamanaIndexing_observed` graph-construction pipeline live—highlighting greedy search expansions, visited rings, robust-prune candidates, rejected edges, $\alpha$-coverage witnesses, and exact 5-NN overlap in the full input space.
 
+| Completed 3D Graph (`500` pts, 100D → 3D PCA, Exact-KNN Overlay) | Active Step Focus (Greedy Search Expansion & Frontier Highlight) |
+| :---: | :---: |
+| ![Completed Vamana 3D Graph](docs/assets/visualizer-graph.png) | ![Vamana Live Step Focus](docs/assets/visualizer-focus.png) |
 
-# Execute
+---
 
-## Installation of test Framework
-To install the check library run
-```sudo apt-get install check```
+## Architecture & Engineering Highlights
 
+- **AVX2 SIMD Distance Kernel (`src/graph.c`):** Vectorized 8-lane `squared_euclidean_distance` using `_mm256_sub_ps`, `_mm256_mul_ps`, and horizontal F32 reduction with scalar tail handling.
+- **Fast Greedy Search (`src/graph.c`):** Replaced per-round `get_the_difference` array rebuilds and linear `arrayContains` scans with a per-query open-addressed `GreedyMembershipSlot` hash set (`VISITED` / `IN_LAMDA` bitflags), geometric capacity doubling (`reserve_int_array`), and `qsort` over `RankedPoint` (with a 32-element stack fast-path).
+- **Straggler-Free Stitched Vamana Parallelism (`src/threadFunctions.c`, `src/graph.c`):**
+  - Real-world filtered datasets are heavily skewed (in `testSets/dummy-data.bin`, 2 of 129 categories hold **61.8%** of all vectors), causing static per-filter thread assignment to stall one thread for 3–4× longer than peers.
+  - **Hybrid Inter-/Intra-Category Scheduler:** Sorts categories largest-first (LPT). Large categories (`count >= max(4 * R_small, 128)`) run **cooperatively across all threads** using guided atomic batching (`batch = clamp(remaining / (4 * T), 1, 16)`), a striped `VertexLocks` mutex table (capped at 4,096 mutexes, strictly one lock held at a time to prevent deadlocks), thread-local `splitmix64` PRNG (eliminating global glibc `rand()` contention), and single-pass `qsort`-based `compute_pruned_neighbors`. Remaining small categories are dynamically work-stolen atomically across the same thread pool.
+- **Interactive 3D Raylib Visualizer (`src/vamanaVisualizer.c`):** Supports both labeled `.bin` (100D + category + timestamp) and category-free `.fvecs` datasets (`3`–`256` dimensions, e.g., `testSets/siftsmall/siftsmall_base.fvecs`), real-time speed/step/pause/restart controls, degree-heat vs. category coloring, and automated `--screenshot` capture.
 
-## Executables
-To create the test executable run
-```make test```
+---
 
-To create the recall programm for Filter Vamana  run
-``` make recallf ```
+## Benchmarks
 
-To create the Filtered Vamana executable that creates the Filtered Vamana Graphs run
-```make createFilteredVamana```
+**Testbed:** Ubuntu (WSL2), `gcc -mavx2 -O3 -Wall -Wextra -pthread`, AMD Ryzen 5 2600 (4 vCPUs exposed in VM).  
+**Dataset:** Bundled [`testSets/dummy-data.bin`](testSets/dummy-data.bin) (`10,000 × 100D` vectors, `129` skewed categories: Category 1 = `3,912` pts [39.1%], Category 0 = `2,270` [22.7%], Category 6 = `839` [8.4%]), queried with [`testSets/dummy-queries.bin`](testSets/dummy-queries.bin) (`10,000` queries) against [`testSets/groundtruth.ivecs`](testSets/groundtruth.ivecs) (`Recall@100`).  
+*(The 1M SIGMOD contest dataset `contest-data-release-1m.bin` is not bundled in the repository; historical 1M course benchmark logs remain preserved in [`results.txt`](results.txt).)*
 
-To create the Recall program for the Stitched Vamana run
-``` make recallst ```
+### 1. GreedySearch Hot-Path Optimization (`80e610d` Baseline vs. Hash-Set + `qsort`)
 
-To create the Stitched Vamana executable that creates the Stitched Vamana Graphs run
-``` make stitched ```
+| Parameter Setting | Metric | Baseline (`80e610d`) | Hash-Set + `qsort` (`5184862`) | Speedup / Delta |
+| :--- | :--- | :---: | :---: | :---: |
+| **`L=120, R=60, α=1.2`** | Indexing Wall Time (1T) | `26.52s` *(27.14s / 25.89s)* | **`14.10s`** *(median of 3)* | **1.88× faster** |
+| | Indexing Wall Time (4T) | `15.12s` *(13.85s / 16.39s)* | **`7.50s`** *(median of 3)* | **2.02× faster** |
+| | 10k Query Suite Time | `84.549s` (`0.008s` avg, `0.087s` max) | **`43.651s`** (`0.004s` avg, `0.034s` max) | **1.94× faster** |
+| | Recall@100 (4T graph) | `98.122%` (`460,894 / 469,713`) | **`98.110%`** (`460,836 / 469,713`) | `-0.012 pp` *(parity)* |
+| **`L=200, R=20, α=1.2`** | Indexing Wall Time (1T) | `65.87s` *(65.39s / 66.34s)* | **`26.76s`** *(median of 3)* | **2.46× faster** |
+| | Indexing Wall Time (4T) | `32.75s` *(31.42s / 34.07s)* | **`13.49s`** *(median of 3)* | **2.43× faster** |
+| | 10k Query Suite Time | `171.486s` (`0.017s` avg, `0.115s` max) | **`70.481s`** (`0.007s` avg, `0.063s` max) | **2.43× faster** |
+| | Recall@100 (4T graph) | `97.185%` (`456,486 / 469,709`) | **`97.257%`** (`456,822 / 469,708`) | `+0.072 pp` *(parity)* |
 
-## Run
+### 2. Multithreaded Stitched Vamana Scaling (Static Per-Filter vs. Hybrid Cooperative Parallelism)
 
-### create filtered Vamana
-In order to run the create for  Filtered Vamana sample command
-```./createFilteredVamana -b contest-data-release-1m.bin --graph filteredVamana1mParallel4ThreadsL120R60Testdsa -L 120 -a 1.2 -R 60 -t 3```
+*(Medians of 3 trials per thread count; imbalance = `max_thread_time / min_thread_time` on median trial)*
 
-### Recall
-In order to run the Recall program of Filter Vamana run(sample command)
-#### ex:
-```./recallFilteredVamana -b contest-data-release-1m.bin -q contest-queries-release-1m.bin --graph filteredVamana1mParallel4Threads -g neighbors1m.ivecs -R 60 -a 1.2 -L 120 -k 100 -t 4```
+| Config | Threads | Static Per-Filter (`5184862`) | Thread Imbalance (Static) | Hybrid Parallel (`b697884`) | Thread Imbalance (Hybrid) | Speedup vs. Static | Recall@100 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`L=120, R=60, α=1.2`** | `1` | `14.10s` | — | `15.69s` | — | — | `98.152%` |
+| | `2` | `8.82s` | `1.22×` (`8.82s / 7.23s`) | **`8.64s`** | **`1.001×`** (`8.63s / 8.62s`) | `1.02×` | — |
+| | `4` | `7.50s` | `3.16×` (`7.50s / 2.37s`) | **`4.51s`** (`3.48×` vs 1T) | **`1.004×`** (`4.49s / 4.47s`) | **1.66× faster** *(3.35× vs Baseline)* | **`98.152%`** |
+| | `8` *(4 vCPUs)* | `7.81s` | `14.18×` (`7.80s / 0.55s`) | **`4.89s`** | **`1.006×`** (`4.84s / 4.81s`) | **1.60× faster** | — |
+| **`L=200, R=20, α=1.2`** | `1` | `26.76s` | — | `35.98s` | — | — | `97.543%` |
+| | `2` | `16.10s` | `1.21×` (`16.10s / 13.31s`) | **`12.05s`** (`2.99×` vs 1T) | **`1.000×`** (`12.05s / 12.05s`) | **1.34× faster** | — |
+| | `4` | `13.49s` | `3.94×` (`13.49s / 3.42s`) | **`7.25s`** (`4.96×` vs 1T) | **`1.001×`** (`7.23s / 7.22s`) | **1.86× faster** *(4.52× vs Baseline)* | **`97.527%`** |
+| | `8` *(4 vCPUs)* | `14.16s` | `26.22×` (`14.16s / 0.54s`) | **`7.14s`** | **`1.009×`** (`7.10s / 7.04s`) | **1.98× faster** | — |
 
+> **Why Hybrid 1T takes slightly longer on `R=20` while raising Recall@100 by +0.27–0.34 pp:** `compute_pruned_neighbors` replaces `robust_prune_impl`'s legacy `int` distance truncation and element-skipping removal loop with exact `float` distance sorting and full-sweep $\alpha$-pruning, producing slightly denser, higher-quality pruned neighborhoods (`97.527%` vs `97.185%` Baseline). Under 4 threads, removing the Category-1 straggler cuts 4T indexing down to **`4.51s`** (`L=120, R=60`) and **`7.25s`** (`L=200, R=20`) with `< 1%` thread load imbalance.
 
-### create stiched  Vamana
-In order to run the create for  Stiched Vamana sample command
-```./stitchedVamana -b contest-data-release-1m.bin -a 1.2 -R 60 -L 120 -t 4```
+---
 
+## Build, Test & Run
 
-Similarly, to run the Recall program of Stitched Vamana run sample command
-#### ex:
-```./recallStitchedVamana -b testSets/dummy-data.bin -q testSets/dummy-queries.bin -g testSets/groundtruth.ivecs --graph stitchedGraph -R 30 -a 1.3 -k 100 -L 200 -t 4```
-
-You need to use the following flags:
-
-```-b <base_file_location>```
-
-```-q <query_file_location>```
-
-```-g <groundtruth_file_location>```
-
-```--graph <graph_file_location>```
-
-```-a alpha``` float
-
-```-L Lamda``` integer
-
-```-R R``` integer
-
-```-k k``` integer
-
-The arguments a and R are mandatory in case the graph file doesnt exist. In this case the program will create the graph(s) needed and save the graph(s) on this path ```<graph_file_location_R<r>.bin```
-
-### Graph Creation
-#### Stitched Graphs
-To create the Sticthed Graphs you can either use the ```recallStitchedVamana``` executable or the ```stitchedVamana``` one.
-
-To run the ```stitchedVamana``` you need to use the following arguments:
-
-```-b <base_file_location>```
-
-```-a alpha``` float
-
-```-L Lamda``` integer
-
-```-R R``` integer
-
-In this case the graph will be stored in a file named __stitchedGraph_R<r>.bin__ 
-
-#### Filtered Graph
-The Filtered graph can be created by running the ```recallFilteredVamana``` executable.
-
-
-## Live 3D Vamana Visualizer
-
-The visualizer runs the Project 3 stitched Vamana indexer and displays its live search, robust-prune, and edge-update events in a native C window. It reduces each input vector to 3D with PCA over up to 4,096 evenly-spaced dataset rows (all rows for smaller runs). The first three principal components and their explained-variance percentages are shown in the window. PCA preserves the strongest variance directions; a 3D view cannot preserve every distance from the original vector dimensions. Every outgoing edge between displayed points is drawn continuously, not only for the selected point. Nodes are spheres colored by outgoing degree (blue = few links, red = many); select a sphere to inspect its category and outgoing links. Large datasets show a deterministic point sample of up to 18,000 points, with edges among the displayed sample.
-
-### Requirements
-
-Install a C compiler, pthreads, and Raylib development files. The build uses `pkg-config raylib` when the package provides its metadata; it also supports the standard `/usr/local` Raylib install built from upstream source.
-
-For Ubuntu or WSL, the following installs the build tools and Raylib's Linux graphics dependencies, then builds and installs Raylib 5.5:
+### Prerequisites
 
 ```sh
-sudo apt update
-sudo apt install -y build-essential git pkg-config libasound2-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev libglu1-mesa-dev libxcursor-dev libxinerama-dev
-git clone --depth 1 --branch 5.5 https://github.com/raysan5/raylib.git ~/raylib
-make -C ~/raylib/src PLATFORM=PLATFORM_DESKTOP
-sudo make -C ~/raylib/src install
-sudo ldconfig
+sudo apt-get update
+sudo apt-get install -y build-essential check libsubunit-dev
 ```
 
-Raylib is also available as `libraylib-dev` in some distribution releases. If it is available for your release, installing that package together with `pkg-config` and `build-essential` is sufficient. See the [official Raylib Linux guide](https://github.com/raysan5/raylib/wiki/Working-on-GNU-Linux) for other platforms and package names.
+*(Required only for the optional 3D visualizer: Raylib 5.5 development headers/library via `libraylib-dev` or built from [upstream source](https://github.com/raysan5/raylib/wiki/Working-on-GNU-Linux) into `/usr/local`.)*
 
-### Build and run
+### Build Targets & Unit Tests
+
+```sh
+make              # Build all core CLI binaries (stitchedVamana, recallStitchedVamana,
+                  # recallFilteredVamana, createFilteredVamana, groundtruth)
+make test         # Compile and run Check unit tests (15/15 checks)
+make stitched     # Build Stitched Vamana indexer only
+make recalls      # Build Stitched Vamana recall evaluator only
+make createFiltered  # Build Filtered Vamana indexer only
+make recallf      # Build Filtered Vamana recall evaluator only
+make visualize    # Build 3D Raylib live visualizer (requires Raylib)
+make clean        # Remove build objects and compiled binaries
+```
+
+### CLI Usage Examples
+
+**Stitched Vamana Indexing & Recall@100:**
+
+```sh
+./stitchedVamana -b testSets/dummy-data.bin -L 120 -R 60 -a 1.2 -t 4
+./recallStitchedVamana -b testSets/dummy-data.bin -q testSets/dummy-queries.bin \
+  -g testSets/groundtruth.ivecs --graph graphs/stitchedGraph -R 60 -a 1.2 -k 100 -L 120 -t 4
+```
+
+**Filtered Vamana Indexing & Recall@100:**
+
+```sh
+./createFilteredVamana -b testSets/dummy-data.bin --graph graphs/filteredGraph.bin -L 120 -a 1.2 -R 60 -t 4
+./recallFilteredVamana -b testSets/dummy-data.bin -q testSets/dummy-queries.bin \
+  -g testSets/groundtruth.ivecs --graph graphs/filteredGraph.bin -R 60 -a 1.2 -L 120 -k 100 -t 4
+```
+
+**3D Live Visualizer (`vamanaVisualizer`):**
 
 ```sh
 make visualize
+
+# Labeled 100D dataset (500-point slice for crisp graph inspection)
 ./vamanaVisualizer -b testSets/dummy-data.bin --max-points 500 --seed 42 -L 100 -R 30 -a 1.2 -t 1
-```
 
-The command indexes a small, repeatable 500-point slice of the bundled 10,000-point dummy dataset so its full graph is easy to inspect. The window starts indexing at a deliberately slow pace. Left-click and drag the graph to orbit (right-drag also works); use the wheel to zoom and click a sphere without dragging to inspect it. Scroll over the connection list to browse every outgoing edge for the selected point. The control panel has Restart, Pause/Resume, Step, Slower, Faster, Max speed, KNN links, Categories, and Focus controls. Restart cancels the current indexing run, clears its partial graph, and starts the same dataset and parameters from the beginning. Focus is on by default: while greedy search or robust prune is active, it dims unrelated points and links to emphasize the current step. Turn Focus off with the button or `H` to return to the undimmed graph. The start point is marked gold, greedy-search expansions cyan, visited points orange, prune candidates violet, rejected candidates red, and alpha-coverage witnesses purple. Keyboard shortcuts are Space (pause/resume), N (one step), `+`/`-` (change pace), M (maximum speed), F (follow the current point), K (toggle exact-neighbor links), C (switch between degree heat and category colors), H (toggle step focus), and Left/Right (select another visible point).
-
-For a category-free standard `.fvecs` dataset, add `--fvecs`. The loader reads each record's dimension (3 to 256) and all of its float coordinates, then puts every vector in one synthetic category so the stitched indexer can build a single graph. Project 1's SIFT-small 128D base dataset is included at `testSets/siftsmall/siftsmall_base.fvecs`:
-
-```sh
+# Unlabeled 128D SIFT-small .fvecs dataset
 ./vamanaVisualizer -b testSets/siftsmall/siftsmall_base.fvecs --fvecs --max-points 500 --seed 42 -L 100 -R 30 -a 1.2 -t 1
+
+# Automated high-speed screenshot capture
+./vamanaVisualizer -b testSets/dummy-data.bin --max-points 500 --seed 42 -L 100 -R 30 -a 1.2 -t 1 \
+  --max-speed --screenshot docs/assets/visualizer-graph.png
 ```
 
-The existing project `.bin` format remains supported without `--fvecs`; it stores category and timestamp values alongside each 100-dimensional vector. Both the Vamana distance calculations and the visualizer's PCA and exact-KNN overlays use the full input dimension, including SIFT's 128 dimensions.
+**Visualizer Controls:** Left/right drag to orbit, scroll wheel to zoom, click any sphere to inspect outgoing Vamana links and exact 5-NN overlap; `Space` pause/resume, `N` step, `+`/`-` pace, `M` max speed, `F` follow active point, `K` exact-KNN overlay, `C` degree-heat/category colors, `H` step focus, `Left`/`Right` cycle visible points.
 
-The graph is drawn in gray, selected-point Vamana links in cyan, exact same-category nearest neighbors in gold, and greedy-search visits as orange rings. Search visits are markers rather than edges because Vamana evaluates a candidate without necessarily traversing a direct edge to it. During robust prune, a rejected candidate is highlighted red and its alpha-coverage witness purple. Sphere colors default to outgoing-degree heat (blue for few links through red for many); switch to category colors to inspect category structure in the PCA layout. The selected-point panel lists the exact nearest IDs and reports two separate overlaps: how many exact neighbors are present in the current Vamana graph, and how many remain neighbors in the PCA 3D projection. Exact KNN calculations run on a background worker; use manual selection during indexing, or let indexing finish while following the current point.
+---
 
-The edge renderer caches its batched graph-line snapshot and rebuilds it only after graph changes; GPU work does not hold the indexer's graph lock. Sphere detail decreases as the displayed sample grows to keep large views responsive; the window also shows its current FPS and the number of displayed edge directions.
+## Repository Layout
 
-The arguments are the same Vamana parameters used by the other executables: `-b` for the base dataset, `-L` for greedy-search width, `-R` for the maximum degree, `-a` for alpha, and `-t` for worker threads. Stitched indexing uses `R / 2` per category graph, as the existing `stitchedVamana` executable does. The completed graph is saved under `graphs/stitchedVisualizer_...bin`; pass `--graph <path>` to choose another output path. Increase `--max-points` to index and render more of the dataset; `--trace visualizer-events.csv` writes the event stream for inspection.
-
-To build with debug symbols and no optimization:
-
-```sh
-make visualize-debug
-./vamanaVisualizer-debug -b testSets/dummy-data.bin -L 80 -R 24 -a 1.2 -t 1 --max-points 800 --seed 42 --trace visualizer-events.csv
+```text
+├── headers/                   # Public C headers (dataset, graph, recallFunctions, structs, threads, time)
+├── src/
+│   ├── graph.c                # AVX2 distance, hash-set greedy search, pruning, Filtered & Vamana core
+│   ├── threadFunctions.c      # Hybrid intra-/inter-category pthreads Stitched Vamana scheduler
+│   ├── dataset.c              # .bin / .fvecs / .ivecs loaders & graph serialization
+│   ├── stitchedVamana.c       # Stitched Vamana CLI indexer
+│   ├── recallStitchedVamana.c # Stitched Vamana recall & query latency benchmark
+│   ├── CreateFilteredVamana.c # Filtered Vamana CLI indexer
+│   ├── recallFilteredVamana.c # Filtered Vamana recall evaluator
+│   ├── recallFunctions.c      # Recall@k computation
+│   └── vamanaVisualizer.c     # Live 3D Raylib PCA visualizer & screenshot tool
+├── tests/                     # Check unit tests & graph mocks (15 tests)
+├── testSets/                  # Bundled 10k 100D dummy dataset, queries, groundtruth, & 128D siftsmall
+├── docs/
+│   ├── index.html             # GitHub Pages entry redirecting to the optimization explainer
+│   ├── optimization-explainer.html  # Interactive greedy-search before/after walkthrough
+│   └── assets/                # 3D visualizer showcase PNGs
+├── .github/workflows/         # CI unit test & GitHub Pages deployment workflows
+└── Project Analysis.pdf       # Original course design & algorithm analysis report
 ```
 
+---
 
-# Cleaning
+## Original Project & Authors
 
-To clean the object files run
-```make clean```
+Built for the Software Development for Information Systems course (Department of Informatics & Telecommunications, NKUA / UoA) using the [SIGMOD 2024 Contest](https://transactional.blog/sigmod-contest/2024) filtered ANN problem setting:
+
+- **Thomas Karagiannis** (`sdi1800064@di.uoa.gr`)
+- **Konstantinos Mavraidis** (`sdi0700101@di.uoa.gr`)
+
+See [`Project Analysis.pdf`](Project%20Analysis.pdf) for the original academic design report and [`results.txt`](results.txt) for historical 10k & 1M benchmark logs.

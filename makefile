@@ -60,7 +60,7 @@ DEBUG_FLAGS = -I$(HEADER_DIR) -Wall -Wextra -g -O0 -pthread
 LDFLAGS = -lcheck -lsubunit -lm -pthread
 
 # Default rule (normal build)
-all: $(EXEC)
+all: stitched recalls recallf createFiltered groundtruth
 
 
 #Rule to link the object files into an executable
@@ -97,26 +97,22 @@ createFiltered: $(SRC_DIR)/dataset.c $(SRC_DIR)/graph.c $(SRC_DIR)/CreateFiltere
 	$(CC) -mavx2 -O3 -o createFilteredVamana $(SRC_DIR)/dataset.c $(SRC_DIR)/graph.c $(SRC_DIR)/CreateFilteredVamana.c $(CFLAGS) -lm
 
 # Rule to compile and link the test executable
-smth: smth.c $(SRC_DIR)/dataset.c
-	$(CC) -o smth smth.c $(SRC_DIR)/dataset.c $(SRC_DIR)/graph.c $(CFLAGS) $(LDFLAGS)
-
-# Rule to compile and link the test executable
 test: $(TEST_OBJ_FILES) $(OBJ_FILES)
-	@mkdir -p $(OBJ_DIR) # Ensure obj directory exists before compiling test files
+	@mkdir -p $(OBJ_DIR)
 	$(CC) $(CFLAGS) $(TEST_OBJ_FILES) $(OBJ_FILES) $(LDFLAGS) -o $(TEST_TARGET)
 	./$(TEST_TARGET)
 
 # Compile test files into object files
 $(OBJ_DIR)/%.o: $(TEST_DIR)/%.c
-	@mkdir -p $(OBJ_DIR) # Ensure obj directory exists for test files
+	@mkdir -p $(OBJ_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 groundtruth: $(SRC_DIR)/groundtruth.c $(SRC_DIR)/dataset.c $(SRC_DIR)/graph.c
-	$(CC) -o groundtruth $(SRC_DIR)/groundtruth.c $(SRC_DIR)/dataset.c $(SRC_DIR)/graph.c $(CFLAGS) $(LDFLAGS)
+	$(CC) -o groundtruth $(SRC_DIR)/groundtruth.c $(SRC_DIR)/dataset.c $(SRC_DIR)/graph.c $(CFLAGS) -lm
 
 # Clean rule to remove object files and executables
 clean:
-	rm -rf $(OBJ_DIR)/*.o recallSticthedVamana recallFilteredVamana smth groundtruth output.txt stitchedVamana vamanaVisualizer vamanaVisualizer-debug run_tests
+	rm -rf $(OBJ_DIR)/*.o recallStitchedVamana recallFilteredVamana createFilteredVamana groundtruth exclude output.txt stitchedVamana vamanaVisualizer vamanaVisualizer-debug run_tests
 
 # Phony targets
-.PHONY: all debug clean test visualize visualize-debug
+.PHONY: all clean test stitched recalls recallf createFiltered groundtruth visualize visualize-debug
